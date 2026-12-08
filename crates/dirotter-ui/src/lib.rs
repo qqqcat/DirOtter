@@ -197,9 +197,18 @@ struct FinishedPayload {
 
 struct ScanFinalizePayload {
     summary: ScanSummary,
-    store: NodeStore,
+    store: Option<NodeStore>,
     errors: Vec<ScanErrorRecord>,
     cleanup_analysis: CleanupAnalysis,
+    top_files: Vec<dirotter_scan::RankedPath>,
+    top_dirs: Vec<dirotter_scan::RankedPath>,
+}
+
+struct ScanResultSource {
+    root: String,
+    snapshot_saved: bool,
+    // Apply successful deletions since the saved snapshot when reloading it.
+    deleted_targets: Vec<SelectedTarget>,
 }
 
 #[derive(Clone)]
@@ -345,6 +354,7 @@ pub struct DirOtterNativeApp {
     page: Page,
     available_volumes: Vec<dirotter_platform::VolumeInfo>,
     root_input: String,
+    scan_result_source: Option<ScanResultSource>,
     status: AppStatus,
     summary: ScanSummary,
     store: Option<NodeStore>,
@@ -391,7 +401,7 @@ pub struct DirOtterNativeApp {
     language: Lang,
     theme_dark: bool,
     advanced_tools_enabled: bool,
-    cache: CacheStore,
+    cache: Arc<CacheStore>,
 
     perf: PerfMetrics,
     diagnostics_json: String,
@@ -441,6 +451,7 @@ impl DirOtterNativeApp {
             page: Page::Dashboard,
             available_volumes,
             root_input: initial_root,
+            scan_result_source: None,
             status: AppStatus::Idle,
             summary: ScanSummary::default(),
             store: None,
@@ -488,7 +499,7 @@ impl DirOtterNativeApp {
             language,
             theme_dark,
             advanced_tools_enabled,
-            cache,
+            cache: Arc::new(cache),
             perf: PerfMetrics::default(),
             diagnostics_json: String::new(),
             selection: SelectionState::default(),
@@ -498,6 +509,11 @@ impl DirOtterNativeApp {
 
         if app.advanced_tools_enabled {
             if let Ok(Some(snapshot)) = app.cache.load_latest_snapshot(&app.root_input) {
+                app.scan_result_source = Some(ScanResultSource {
+                    root: app.root_input.clone(),
+                    snapshot_saved: true,
+                    deleted_targets: Vec::new(),
+                });
                 app.store = Some(snapshot);
                 app.sync_summary_from_store();
                 app.sync_rankings_from_store();
@@ -1514,10 +1530,10 @@ impl DirOtterNativeApp {
     }
 
     fn start_scan_for_root(&mut self, root: String) {
+        if self.scan_active() || self.delete_active() {
+            return;
+        }
         self.root_input = root;
-        self.result_store_load_session = None;
-        self.missing_result_store_root = None;
-        self.page = Page::CurrentScan;
         self.start_scan();
     }
 
@@ -1683,17 +1699,10 @@ impl DirOtterNativeApp {
     }
 
     fn sync_summary_from_store(&mut self) {
-        if let Some(store) = self.store.as_ref() {
-            if let Some(root) = store.nodes.iter().find(|node| node.parent.is_none()) {
-                self.summary.scanned_files = root.file_count;
-                self.summary.scanned_dirs = root.dir_count;
-                self.summary.bytes_observed = root.size_subtree.max(root.size_self);
-            }
-        } else {
-            self.summary.scanned_files = 0;
-            self.summary.scanned_dirs = 0;
-            self.summary.bytes_observed = 0;
-        }
+        let summary = controller::summarize_store(self.store.as_ref()).unwrap_or_default();
+        self.summary.scanned_files = summary.scanned_files;
+        self.summary.scanned_dirs = summary.scanned_dirs;
+        self.summary.bytes_observed = summary.bytes_observed;
     }
 
     fn sync_rankings_from_store(&mut self) {
@@ -1705,17 +1714,34 @@ impl DirOtterNativeApp {
             return;
         };
 
-        let top_files: Vec<dirotter_scan::RankedPath> = store
+        let (top_files, top_dirs) = Self::result_rankings(store);
+        self.set_result_rankings(top_files, top_dirs);
+    }
+
+    fn result_rankings(
+        store: &NodeStore,
+    ) -> (
+        Vec<dirotter_scan::RankedPath>,
+        Vec<dirotter_scan::RankedPath>,
+    ) {
+        let top_files = store
             .top_n_largest_files(32)
             .into_iter()
             .map(|node| (node.path.clone(), node.size_self))
             .collect();
-        let top_dirs: Vec<dirotter_scan::RankedPath> = store
+        let top_dirs = store
             .largest_dirs(32)
             .into_iter()
             .map(|node| (node.path.clone(), node.size_subtree.max(node.size_self)))
             .collect();
+        (top_files, top_dirs)
+    }
 
+    fn set_result_rankings(
+        &mut self,
+        top_files: Vec<dirotter_scan::RankedPath>,
+        top_dirs: Vec<dirotter_scan::RankedPath>,
+    ) {
         self.live_top_files = top_files.clone();
         self.live_top_dirs = top_dirs.clone();
         self.completed_top_files = top_files;
@@ -1878,12 +1904,23 @@ impl DirOtterNativeApp {
                 .cloned()
                 .collect();
             succeeded_targets.sort_by(|a, b| b.path.len().cmp(&a.path.len()));
-            let finalize_store = if matches!(session_snapshot.mode, ExecutionMode::FastPurge) {
-                self.store = None;
-                None
-            } else {
-                self.store.take()
-            };
+            self.result_store_load_session = None;
+            if let Some(source) = self.scan_result_source.as_mut() {
+                source
+                    .deleted_targets
+                    .extend(succeeded_targets.iter().cloned());
+            }
+            let can_use_saved_snapshot = self
+                .scan_result_source
+                .as_ref()
+                .is_some_and(|source| source.snapshot_saved);
+            let finalize_store =
+                if session_snapshot.mode == ExecutionMode::FastPurge && can_use_saved_snapshot {
+                    self.store = None;
+                    None
+                } else {
+                    self.store.take()
+                };
             self.delete_session = None;
             self.delete_finalize_session = Some(start_delete_finalize_session(
                 self.egui_ctx.clone(),
@@ -1977,8 +2014,14 @@ impl DirOtterNativeApp {
         self.explorer_feedback = None;
     }
 
+    fn result_root(&self) -> &str {
+        self.scan_result_source
+            .as_ref()
+            .map_or(self.root_input.as_str(), |source| source.root.as_str())
+    }
+
     fn current_volume_info(&self) -> Option<dirotter_platform::VolumeInfo> {
-        dirotter_platform::volume_info(&self.root_input).ok()
+        dirotter_platform::volume_info(self.result_root()).ok()
     }
 
     fn volume_numbers(&self) -> Option<(u64, u64, u64)> {
@@ -2032,14 +2075,21 @@ impl DirOtterNativeApp {
             return;
         };
 
-        self.store = Some(payload.store);
+        let released_result_store = payload.store.is_none();
+        if let Some(source) = self.scan_result_source.as_mut() {
+            source.snapshot_saved = released_result_store;
+        }
+        self.store = payload.store;
         self.result_store_load_session = None;
         self.missing_result_store_root = None;
         self.summary = payload.summary;
         self.errors = payload.errors;
-        self.sync_rankings_from_store();
+        self.set_result_rankings(payload.top_files, payload.top_dirs);
         self.apply_cleanup_analysis(Some(payload.cleanup_analysis));
-        let released_result_store = self.release_result_store_to_snapshot();
+        if released_result_store {
+            self.selection = SelectionState::default();
+            self.reset_duplicate_prep();
+        }
         self.reset_duplicate_review();
         self.status = AppStatus::Completed;
         self.scan_current_path = None;
@@ -2059,7 +2109,7 @@ impl DirOtterNativeApp {
         let telemetry_snapshot = telemetry::snapshot();
         let system_snapshot = telemetry::system_snapshot();
         let metrics = telemetry::metric_descriptors();
-        let path_access = dirotter_platform::assess_path_access(&self.root_input)
+        let path_access = dirotter_platform::assess_path_access(self.result_root())
             .map(|a| {
                 serde_json::json!({
                     "normalized_path": a.normalized_path,
@@ -2137,7 +2187,14 @@ impl DirOtterNativeApp {
         let Some(store) = self.store.as_ref() else {
             return false;
         };
-        self.cache.save_snapshot(&self.root_input, store).is_ok()
+        let root = self.result_root().to_owned();
+        let snapshot_saved = self.cache.save_snapshot(&root, store).is_ok();
+        self.scan_result_source = Some(ScanResultSource {
+            root,
+            snapshot_saved,
+            deleted_targets: Vec::new(),
+        });
+        snapshot_saved
     }
 
     fn release_result_store_to_snapshot(&mut self) -> bool {
@@ -2164,7 +2221,7 @@ impl DirOtterNativeApp {
         if self.store.is_some() {
             return true;
         }
-        match self.cache.load_latest_snapshot(&self.root_input) {
+        match self.cache.load_latest_snapshot(self.result_root()) {
             Ok(Some(snapshot)) => {
                 self.store = Some(snapshot);
                 self.sync_summary_from_store();
@@ -2183,6 +2240,10 @@ impl DirOtterNativeApp {
 
     fn can_reload_result_store_from_cache(&self) -> bool {
         self.store.is_none()
+            && self
+                .scan_result_source
+                .as_ref()
+                .is_some_and(|source| source.snapshot_saved)
             && (self.summary.bytes_observed > 0
                 || !self.completed_top_files.is_empty()
                 || !self.completed_top_dirs.is_empty())
@@ -2198,13 +2259,22 @@ impl DirOtterNativeApp {
         self.result_store_load_session.is_some()
     }
 
+    fn navigate_to(&mut self, page: Page) {
+        if page == Page::Duplicates && self.page != page {
+            self.missing_result_store_root = None;
+        }
+        self.page = page;
+    }
+
     fn begin_result_store_load_if_needed(&mut self) {
-        if self.store.is_some()
-            || self.result_store_load_session.is_some()
+        let Some(source) = self.scan_result_source.as_ref() else {
+            return;
+        };
+        if self.result_store_load_session.is_some()
             || self.scan_active()
             || self.delete_active()
             || !self.can_reload_result_store_from_cache()
-            || self.missing_result_store_root.as_deref() == Some(self.root_input.as_str())
+            || self.missing_result_store_root.as_deref() == Some(source.root.as_str())
         {
             return;
         }
@@ -2212,7 +2282,8 @@ impl DirOtterNativeApp {
         self.result_store_load_session = Some(start_result_store_load_session(
             self.egui_ctx.clone(),
             self.cache.session_root().to_path_buf(),
-            self.root_input.clone(),
+            source.root.clone(),
+            source.deleted_targets.clone(),
         ));
         self.egui_ctx.request_repaint();
     }
@@ -2239,10 +2310,7 @@ impl DirOtterNativeApp {
                 self.summary.scanned_dirs = summary.scanned_dirs;
                 self.summary.bytes_observed = summary.bytes_observed;
             }
-            self.live_top_files = payload.top_files.clone();
-            self.completed_top_files = payload.top_files;
-            self.live_top_dirs = payload.top_dirs.clone();
-            self.completed_top_dirs = payload.top_dirs;
+            self.set_result_rankings(payload.top_files, payload.top_dirs);
             self.apply_cleanup_analysis(payload.cleanup_analysis);
             self.reset_duplicate_review();
             self.reset_duplicate_prep();
@@ -2329,6 +2397,8 @@ impl DirOtterNativeApp {
 
     fn release_dir_otter_memory(&mut self) {
         let before_process = dirotter_platform::process_memory_stats().ok();
+        self.result_store_load_session = None;
+        self.missing_result_store_root = None;
         self.trim_transient_runtime_memory();
         self.completed_top_files.clear();
         self.completed_top_files.shrink_to_fit();
@@ -2342,6 +2412,7 @@ impl DirOtterNativeApp {
         self.errors.shrink_to_fit();
         let snapshot_saved = self.save_snapshot_before_memory_release();
         self.store = None;
+        self.scan_result_source = None;
         self.summary = ScanSummary::default();
         self.scan_current_path = None;
         self.scan_last_event_at = None;
@@ -2425,6 +2496,15 @@ impl DirOtterNativeApp {
     }
 
     fn start_scan(&mut self) {
+        // Finalization owns this session's snapshot until its result has been delivered.
+        if self.scan_active() || self.delete_active() {
+            return;
+        }
+        self.scan_result_source = Some(ScanResultSource {
+            root: self.root_input.clone(),
+            snapshot_saved: false,
+            deleted_targets: Vec::new(),
+        });
         self.page = Page::CurrentScan;
         self.status = AppStatus::Scanning;
         self.scan_current_path = None;
@@ -2446,15 +2526,13 @@ impl DirOtterNativeApp {
         self.cleanup = CleanupPanelState::default();
         self.reset_duplicate_review();
         self.reset_duplicate_prep();
-        self.delete_session = None;
-        self.delete_finalize_session = None;
         self.queued_delete = None;
         self.pending_delete_confirmation = None;
         self.execution_report = None;
         self.last_coalesce_commit = Instant::now();
         let scan_config = self.selected_scan_config();
 
-        let handle = start_scan(PathBuf::from(self.root_input.clone()), scan_config);
+        let handle = start_scan(PathBuf::from(self.result_root()), scan_config);
         let (events, cancel) = handle.into_parts();
         let relay = Arc::new(Mutex::new(ScanRelayState::default()));
         let relay_thread_state = Arc::clone(&relay);
@@ -2506,7 +2584,6 @@ impl DirOtterNativeApp {
     }
 
     fn process_scan_events(&mut self) {
-        let frame_start = Instant::now();
         let mut finished: Option<FinishedPayload> = None;
 
         if let Some(session) = &self.scan_session {
@@ -2616,14 +2693,25 @@ impl DirOtterNativeApp {
             let relay = Arc::new(Mutex::new(ScanFinalizeRelayState::default()));
             let relay_state = Arc::clone(&relay);
             let ctx = self.egui_ctx.clone();
+            let cache = Arc::clone(&self.cache);
+            let root = self.result_root().to_owned();
             std::thread::spawn(move || {
                 let cleanup_analysis = Self::build_cleanup_analysis(&finished.store);
+                let (top_files, top_dirs) = Self::result_rankings(&finished.store);
+                let store = if cache.save_snapshot(&root, &finished.store).is_ok() {
+                    drop(finished.store);
+                    None
+                } else {
+                    Some(finished.store)
+                };
                 let mut state = relay_state.lock().expect("scan finalize relay lock");
                 state.finished = Some(ScanFinalizePayload {
                     summary: finished.summary,
-                    store: finished.store,
+                    store,
                     errors: finished.errors,
                     cleanup_analysis,
+                    top_files,
+                    top_dirs,
                 });
                 drop(state);
                 ctx.request_repaint();
@@ -2635,9 +2723,6 @@ impl DirOtterNativeApp {
         let t = telemetry::snapshot();
         self.perf.avg_snapshot_commit_ms = t.avg_snapshot_commit_ms;
         self.perf.avg_scan_batch_size = t.avg_scan_batch_size;
-        self.perf.frame_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
-        self.perf.last_update = Some(Instant::now());
-        telemetry::record_ui_frame();
     }
 
     #[allow(dead_code)]
@@ -3985,6 +4070,7 @@ impl DirOtterNativeApp {
 
 impl eframe::App for DirOtterNativeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let frame_start = Instant::now();
         if ctx.input(|i| !i.events.is_empty() || i.pointer.delta() != egui::Vec2::ZERO) {
             self.last_user_activity = Instant::now();
         }
@@ -4090,6 +4176,10 @@ impl eframe::App for DirOtterNativeApp {
         self.ui_cleanup_delete_confirm_dialog(ctx);
         self.ui_duplicate_delete_confirm_dialog(ctx);
         self.ui_delete_confirm_dialog(ctx);
+
+        self.perf.frame_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
+        self.perf.last_update = Some(Instant::now());
+        telemetry::record_ui_frame();
     }
 }
 
@@ -5034,6 +5124,7 @@ mod ui_tests {
             page: Page::Dashboard,
             available_volumes: Vec::new(),
             root_input: "d:\\".into(),
+            scan_result_source: None,
             status: AppStatus::Idle,
             summary: ScanSummary::default(),
             store: None,
@@ -5080,7 +5171,7 @@ mod ui_tests {
             language: Lang::En,
             theme_dark: true,
             advanced_tools_enabled: false,
-            cache: CacheStore::for_tests().expect("cache"),
+            cache: Arc::new(CacheStore::for_tests().expect("cache")),
             perf: PerfMetrics::default(),
             diagnostics_json: String::new(),
             selection: SelectionState::default(),
@@ -5233,9 +5324,10 @@ mod ui_tests {
     #[test]
     fn result_store_reloads_only_current_session_results() {
         let mut app = make_test_app();
+        app.summary.bytes_observed = 42;
         assert!(!app.can_reload_result_store_from_cache());
 
-        app.summary.bytes_observed = 42;
+        seed_result_snapshot(&mut app);
         assert!(app.can_reload_result_store_from_cache());
 
         app.summary.bytes_observed = 0;
@@ -5244,6 +5336,170 @@ mod ui_tests {
 
         app.store = Some(NodeStore::default());
         assert!(!app.can_reload_result_store_from_cache());
+    }
+
+    fn seed_result_snapshot(app: &mut DirOtterNativeApp) {
+        let mut store = NodeStore::default();
+        store.add_node(
+            None,
+            "root".into(),
+            app.root_input.clone(),
+            NodeKind::Dir,
+            0,
+        );
+        app.store = Some(store);
+        assert!(app.release_result_store_to_snapshot());
+    }
+
+    fn create_test_scan_root(path: PathBuf) -> String {
+        fs::create_dir_all(&path).expect("create scan root");
+        fs::write(path.join("data.bin"), [0; 64]).expect("write scan fixture");
+        path.to_string_lossy().into_owned()
+    }
+
+    fn wait_for_test_task(mut poll: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !poll() {
+            assert!(Instant::now() < deadline, "background task timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn finish_test_scan(app: &mut DirOtterNativeApp) {
+        wait_for_test_task(|| {
+            app.process_scan_events();
+            app.process_scan_finalize_events();
+            !app.scan_active()
+        });
+    }
+
+    #[test]
+    fn finalized_scan_persists_and_reloads_the_root_it_scanned() {
+        let mut app = make_test_app();
+        let scan_root = create_test_scan_root(app.cache.session_root().join("scan-root"));
+        let next_root = app.cache.session_root().join("next-root");
+        let next_root = next_root.to_string_lossy().into_owned();
+        app.root_input = scan_root.clone();
+        app.start_scan();
+        app.root_input = next_root.clone();
+        wait_for_test_task(|| {
+            app.process_scan_events();
+            app.scan_finalizing()
+        });
+        app.start_scan();
+        assert!(
+            app.scan_session.is_none(),
+            "finalization still owns the result"
+        );
+        wait_for_test_task(|| {
+            app.scan_finalize_session
+                .as_ref()
+                .unwrap()
+                .relay
+                .lock()
+                .unwrap()
+                .finished
+                .is_some()
+        });
+        assert!(app
+            .cache
+            .load_latest_snapshot(&scan_root)
+            .unwrap()
+            .is_some());
+        finish_test_scan(&mut app);
+
+        assert!(app.status == AppStatus::Completed);
+        assert!(app.store.is_none());
+        assert_eq!(app.summary.bytes_observed, 64);
+        assert!(app
+            .cache
+            .load_latest_snapshot(&next_root)
+            .unwrap()
+            .is_none());
+
+        app.page = Page::Duplicates;
+        app.begin_result_store_load_if_needed();
+        wait_for_test_task(|| {
+            app.process_result_store_load_events();
+            !app.result_store_load_active()
+        });
+        assert!(app
+            .store
+            .as_ref()
+            .unwrap()
+            .path_index
+            .contains_key(scan_root.as_str()));
+        assert_eq!(app.root_input, next_root);
+    }
+
+    #[test]
+    fn cancelled_rescan_keeps_partial_results_without_reloading_old_snapshot() {
+        let mut app = make_test_app();
+        app.root_input = create_test_scan_root(app.cache.session_root().join("scan-root"));
+        app.start_scan();
+        finish_test_scan(&mut app);
+        assert!(app.can_reload_result_store_from_cache());
+
+        app.start_scan();
+        let session = app.scan_session.as_ref().expect("scan session");
+        // Stop was clicked before the UI handled the final event.
+        wait_for_test_task(|| session.relay.lock().unwrap().finished.is_some());
+        session.cancel.store(true, Ordering::SeqCst);
+        app.scan_cancel_requested = true;
+        finish_test_scan(&mut app);
+
+        assert!(app.status == AppStatus::Cancelled);
+        assert!(!app.completed_top_files.is_empty());
+        app.page = Page::Duplicates;
+        app.begin_result_store_load_if_needed();
+        assert!(!app.result_store_load_active());
+        assert!(app.store.is_none());
+    }
+
+    #[test]
+    fn automatic_snapshot_write_failure_keeps_the_complete_result_resident() {
+        let fixture = CacheStore::for_tests().expect("test fixture");
+        let mut app = make_test_app();
+        let scan_root = create_test_scan_root(fixture.session_root().join("scan-root"));
+        let blocked_session_root = fixture.session_root().join("blocked-session");
+        app.cache = Arc::new(
+            CacheStore::from_paths(
+                fixture.session_root().join("settings.json"),
+                &blocked_session_root,
+            )
+            .expect("cache"),
+        );
+        fs::remove_dir(&blocked_session_root).expect("replace the empty session directory");
+        fs::write(&blocked_session_root, b"plain file").expect("block snapshot writes");
+        app.root_input = scan_root.clone();
+        app.start_scan();
+        finish_test_scan(&mut app);
+
+        assert!(app.status == AppStatus::Completed);
+        assert!(!app.can_reload_result_store_from_cache());
+        assert_eq!(app.summary.bytes_observed, 64);
+        assert!(app
+            .store
+            .as_ref()
+            .unwrap()
+            .path_index
+            .contains_key(scan_root.as_str()));
+        assert_eq!(app.completed_top_files.len(), 1);
+        assert!(app.cleanup.analysis.is_some());
+
+        let path = PathBuf::from(&scan_root).join("data.bin");
+        let target = app.duplicate_target_from_path(path.to_string_lossy().as_ref(), 64);
+        deliver_test_delete_results(&mut app, vec![(target, true)]);
+        app.process_delete_events();
+        wait_for_test_task(|| {
+            app.process_delete_finalize_events();
+            !app.delete_active()
+        });
+        let store = app.store.as_ref().expect("remaining result store");
+        assert!(!store
+            .path_index
+            .contains_key(path.to_string_lossy().as_ref()));
+        assert_eq!(app.summary.bytes_observed, 0);
     }
 
     #[test]
@@ -5585,6 +5841,7 @@ mod ui_tests {
             page: Page::CurrentScan,
             available_volumes: Vec::new(),
             root_input: "d:\\".into(),
+            scan_result_source: None,
             status: AppStatus::Completed,
             summary: ScanSummary::default(),
             store: Some(store),
@@ -5631,7 +5888,7 @@ mod ui_tests {
             language: Lang::En,
             theme_dark: true,
             advanced_tools_enabled: false,
-            cache: CacheStore::for_tests().expect("cache"),
+            cache: Arc::new(CacheStore::for_tests().expect("cache")),
             perf: PerfMetrics::default(),
             diagnostics_json: String::new(),
             selection: SelectionState {
@@ -5676,6 +5933,7 @@ mod ui_tests {
             page: Page::Errors,
             available_volumes: Vec::new(),
             root_input: "c:\\".into(),
+            scan_result_source: None,
             status: AppStatus::Completed,
             summary: ScanSummary::default(),
             store: Some(store),
@@ -5722,7 +5980,7 @@ mod ui_tests {
             language: Lang::En,
             theme_dark: true,
             advanced_tools_enabled: false,
-            cache: CacheStore::for_tests().expect("cache"),
+            cache: Arc::new(CacheStore::for_tests().expect("cache")),
             perf: PerfMetrics::default(),
             diagnostics_json: String::new(),
             selection: SelectionState {
@@ -5794,6 +6052,7 @@ mod ui_tests {
             page: Page::Dashboard,
             available_volumes: Vec::new(),
             root_input: "d:\\".into(),
+            scan_result_source: None,
             status: AppStatus::Completed,
             summary: ScanSummary::default(),
             store: Some(store),
@@ -5840,7 +6099,7 @@ mod ui_tests {
             language: Lang::En,
             theme_dark: true,
             advanced_tools_enabled: false,
-            cache: CacheStore::for_tests().expect("cache"),
+            cache: Arc::new(CacheStore::for_tests().expect("cache")),
             perf: PerfMetrics::default(),
             diagnostics_json: String::new(),
             selection: SelectionState::default(),
@@ -5955,6 +6214,79 @@ mod ui_tests {
         );
         assert_eq!(installer_category, CleanupCategory::Installer);
         assert_eq!(installer_risk, RiskLevel::Medium);
+    }
+
+    #[test]
+    fn cleanup_cache_scopes_respect_path_boundaries_and_keep_other_candidates() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let mut store = NodeStore::default();
+        let root = store.add_node(None, "資料".into(), r"C:\資料".into(), NodeKind::Dir, 0);
+        let cache = store.add_node(
+            Some(root),
+            "cache".into(),
+            r"C:\資料\cache".into(),
+            NodeKind::Dir,
+            0,
+        );
+        let nested = store.add_node(
+            Some(cache),
+            "cache".into(),
+            r"C:\資料\cache\nested\cache".into(),
+            NodeKind::Dir,
+            0,
+        );
+        for (parent, name, path, size) in [
+            (
+                nested,
+                "child.mkv",
+                r"C:\資料\cache\nested\cache\child.mkv",
+                2 * GIB,
+            ),
+            (cache, "mixed.mkv", r"C:\資料\cache/mixed.mkv", 3 * GIB),
+            (root, "sibling.mkv", r"C:\資料\cache2\sibling.mkv", 4 * GIB),
+            (root, "case.mkv", r"C:\資料\CACHE\case.mkv", 2 * GIB),
+        ] {
+            store.add_node(Some(parent), name.into(), path.into(), NodeKind::File, size);
+        }
+
+        let analysis = cleanup::build_cleanup_analysis(&store);
+        let ranked_items: Vec<_> = analysis
+            .items
+            .iter()
+            .map(|item| {
+                (
+                    item.target.path.as_ref(),
+                    item.category,
+                    item.risk,
+                    item.target.size_bytes,
+                )
+            })
+            .collect();
+        assert_eq!(
+            ranked_items,
+            [
+                (
+                    r"C:\資料\cache",
+                    CleanupCategory::Cache,
+                    RiskLevel::Low,
+                    5 * GIB
+                ),
+                (
+                    r"C:\資料\cache2\sibling.mkv",
+                    CleanupCategory::Video,
+                    RiskLevel::Low,
+                    4 * GIB
+                ),
+                (
+                    r"C:\資料\CACHE\case.mkv",
+                    CleanupCategory::Cache,
+                    RiskLevel::Low,
+                    2 * GIB
+                ),
+            ]
+        );
+        assert_eq!(analysis.quick_clean_bytes, 7 * GIB);
+        assert_eq!(analysis.reclaimable_bytes, 11 * GIB);
     }
 
     #[test]
@@ -6102,6 +6434,7 @@ mod ui_tests {
     #[test]
     fn result_store_load_is_deferred_while_delete_sync_is_active() {
         let mut app = make_test_app();
+        seed_result_snapshot(&mut app);
         app.summary.bytes_observed = 42;
         app.delete_finalize_session = Some(controller::DeleteFinalizeSession {
             relay: Arc::new(Mutex::new(controller::DeleteFinalizeRelayState {
@@ -6120,17 +6453,210 @@ mod ui_tests {
         app.begin_result_store_load_if_needed();
 
         assert!(app.result_store_load_session.is_none());
+
+        app.start_scan_for_root("e:\\".into());
+        assert!(app.delete_finalize_session.is_some());
+        assert!(app.scan_session.is_none());
+        assert_eq!(app.root_input, "d:\\");
     }
 
     #[test]
     fn result_store_load_uses_background_session_instead_of_sync_cache_load() {
         let mut app = make_test_app();
+        seed_result_snapshot(&mut app);
         app.summary.bytes_observed = 42;
 
         app.begin_result_store_load_if_needed();
 
         assert!(app.store.is_none());
         assert!(app.result_store_load_session.is_some());
+    }
+
+    fn deliver_test_delete_results(
+        app: &mut DirOtterNativeApp,
+        outcomes: Vec<(SelectedTarget, bool)>,
+    ) {
+        let request = DeleteRequestScope {
+            label: "Test batch".into(),
+            targets: outcomes.iter().map(|(target, _)| target.clone()).collect(),
+            selection_origin: SelectionOrigin::TopFiles,
+        };
+        let items: Vec<_> = outcomes
+            .into_iter()
+            .map(|(target, success)| dirotter_actions::ExecutionResultItem {
+                path: target.path.to_string(),
+                success,
+                message: String::new(),
+                failure_kind: (!success).then_some(ActionFailureKind::PermissionDenied),
+                retries: 0,
+                platform_kind: None,
+                io_kind: None,
+                path_kind: None,
+            })
+            .collect();
+        let mode = ExecutionMode::FastPurge;
+        let succeeded = items.iter().filter(|item| item.success).count();
+        let mut state = controller::DeleteRelayState::new(&request, mode);
+        state.finished = Some(controller::DeleteFinishedPayload {
+            request,
+            report: ExecutionReport {
+                mode,
+                attempted: items.len(),
+                succeeded,
+                failed: items.len() - succeeded,
+                items,
+            },
+        });
+        app.delete_session = Some(DeleteSession {
+            relay: Arc::new(Mutex::new(state)),
+        });
+    }
+
+    #[test]
+    fn reloading_after_partial_delete_keeps_only_the_remaining_scan_results() {
+        let mut app = make_test_app();
+        let fixture = app.cache.session_root().join("scan-root");
+        app.root_input = create_test_scan_root(fixture.clone());
+        let kept = fixture.join("data.bin");
+        let removed = fixture.join("cache");
+        let child = removed.join("child.bin");
+        fs::create_dir(&removed).expect("create cache folder");
+        fs::write(&child, [0; 32]).expect("write cache file");
+        app.start_scan();
+        finish_test_scan(&mut app);
+        assert!(app.store.is_none());
+        assert_eq!(app.summary.scanned_dirs, 1);
+
+        app.page = Page::Duplicates;
+        app.begin_result_store_load_if_needed();
+        let session = app
+            .result_store_load_session
+            .as_ref()
+            .expect("load session");
+        wait_for_test_task(|| session.relay.lock().unwrap().finished.is_some());
+        app.page = Page::Dashboard;
+        let kept_target = app.duplicate_target_from_path(kept.to_string_lossy().as_ref(), 64);
+        deliver_test_delete_results(
+            &mut app,
+            vec![
+                (
+                    SelectedTarget {
+                        node_id: None,
+                        name: "cache".into(),
+                        path: removed.to_string_lossy().as_ref().into(),
+                        size_bytes: 32,
+                        kind: NodeKind::Dir,
+                        file_count: 1,
+                        dir_count: 1,
+                    },
+                    true,
+                ),
+                (kept_target, false),
+            ],
+        );
+        app.start_scan();
+        assert!(app.delete_session.is_some());
+        assert!(app.scan_session.is_none());
+        app.process_delete_events();
+        assert!(!app.result_store_load_active());
+        wait_for_test_task(|| {
+            app.process_delete_finalize_events();
+            !app.delete_active()
+        });
+        assert_eq!(app.summary.bytes_observed, 64);
+        assert_eq!(app.summary.scanned_dirs, 0);
+        assert!(app.store.is_none());
+
+        app.page = Page::Duplicates;
+        app.begin_result_store_load_if_needed();
+        wait_for_test_task(|| {
+            app.process_result_store_load_events();
+            !app.result_store_load_active()
+        });
+        let store = app.store.as_ref().expect("remaining result store");
+        assert!(!store
+            .path_index
+            .contains_key(removed.to_string_lossy().as_ref()));
+        assert!(!store
+            .path_index
+            .contains_key(child.to_string_lossy().as_ref()));
+        assert!(store
+            .path_index
+            .contains_key(kept.to_string_lossy().as_ref()));
+        assert_eq!(app.summary.bytes_observed, 64);
+        assert_eq!(app.summary.scanned_dirs, 0);
+
+        // A later scan of this root can discover the same paths again.
+        app.start_scan();
+        finish_test_scan(&mut app);
+        app.navigate_to(Page::Duplicates);
+        app.begin_result_store_load_if_needed();
+        wait_for_test_task(|| {
+            app.process_result_store_load_events();
+            !app.result_store_load_active()
+        });
+        let store = app.store.as_ref().expect("rescanned result store");
+        assert!(store
+            .path_index
+            .contains_key(child.to_string_lossy().as_ref()));
+    }
+
+    #[test]
+    fn clearing_results_discards_a_completed_load_waiting_for_delivery() {
+        let mut app = make_test_app();
+        app.root_input = create_test_scan_root(app.cache.session_root().join("scan-root"));
+        app.start_scan();
+        finish_test_scan(&mut app);
+        app.page = Page::Duplicates;
+        app.begin_result_store_load_if_needed();
+        let session = app
+            .result_store_load_session
+            .as_ref()
+            .expect("load session");
+        wait_for_test_task(|| session.relay.lock().unwrap().finished.is_some());
+
+        app.release_dir_otter_memory();
+        app.process_result_store_load_events();
+        assert!(app.store.is_none());
+        assert_eq!(app.summary.scanned_files, 0);
+        assert!(app.completed_top_files.is_empty());
+    }
+
+    #[test]
+    fn reopening_duplicates_retries_a_failed_snapshot_load() {
+        let mut app = make_test_app();
+        seed_result_snapshot(&mut app);
+        app.summary.bytes_observed = 42;
+        let path = fs::read_dir(app.cache.session_root())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "snapshot")
+            })
+            .expect("snapshot file");
+        let hidden = path.with_extension("hidden");
+        fs::rename(&path, &hidden).expect("make the snapshot temporarily unavailable");
+
+        app.navigate_to(Page::Duplicates);
+        app.begin_result_store_load_if_needed();
+        wait_for_test_task(|| {
+            app.process_result_store_load_events();
+            !app.result_store_load_active()
+        });
+        assert!(app.store.is_none());
+        fs::rename(&hidden, &path).expect("restore the snapshot");
+
+        app.begin_result_store_load_if_needed();
+        assert!(!app.result_store_load_active());
+        app.navigate_to(Page::Dashboard);
+        app.navigate_to(Page::Duplicates);
+        app.begin_result_store_load_if_needed();
+        wait_for_test_task(|| {
+            app.process_result_store_load_events();
+            !app.result_store_load_active()
+        });
+        assert!(app.store.is_some());
     }
 
     #[test]

@@ -1,11 +1,11 @@
 use crate::{
-    path_within_scope, SelectedTarget, MAX_BLOCKED_ITEMS_PER_CATEGORY, MAX_CACHE_CLEANUP_ITEMS,
+    SelectedTarget, MAX_BLOCKED_ITEMS_PER_CATEGORY, MAX_CACHE_CLEANUP_ITEMS,
     MAX_CLEANUP_ITEMS_PER_CATEGORY, MAX_CLEANUP_TOTAL_ITEMS, MIN_CACHE_DIR_BYTES,
     MIN_CLEANUP_BYTES,
 };
 use dirotter_actions::ExecutionMode;
 use dirotter_core::{NodeKind, NodeStore, RiskLevel};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 
@@ -102,6 +102,16 @@ pub(crate) fn cleanup_risk_for_path(path: &str, category: CleanupCategory) -> Ri
     }
 }
 
+fn covered_by_cache_scope(path: &str, cache_scopes: &HashSet<&str>) -> bool {
+    if cache_scopes.is_empty() {
+        return false;
+    }
+    cache_scopes.contains(path)
+        || path
+            .match_indices(['\\', '/'])
+            .any(|(offset, _)| cache_scopes.contains(&path[..offset]))
+}
+
 pub(crate) fn build_cleanup_analysis(store: &NodeStore) -> CleanupAnalysis {
     let mut cache_dirs: Vec<&dirotter_core::Node> = store
         .nodes
@@ -121,19 +131,16 @@ pub(crate) fn build_cleanup_analysis(store: &NodeStore) -> CleanupAnalysis {
             .then_with(|| b.size_subtree.cmp(&a.size_subtree))
     });
 
-    let mut cache_scope_paths: Vec<String> = Vec::new();
+    let mut cache_scope_paths = HashSet::new();
     let mut category_candidates: HashMap<CleanupCategory, Vec<CleanupCandidate>> = HashMap::new();
 
     for node in cache_dirs {
         let node_path = store.node_path(node);
-        if cache_scope_paths
-            .iter()
-            .any(|scope| path_within_scope(node_path, scope))
-        {
+        if covered_by_cache_scope(node_path, &cache_scope_paths) {
             continue;
         }
 
-        cache_scope_paths.push(node_path.to_string());
+        cache_scope_paths.insert(node_path);
         let target = SelectedTarget {
             node_id: Some(node.id),
             name: store
@@ -169,10 +176,7 @@ pub(crate) fn build_cleanup_analysis(store: &NodeStore) -> CleanupAnalysis {
         .filter(|node| node.kind == NodeKind::File)
     {
         let node_path = store.node_path(node);
-        if cache_scope_paths
-            .iter()
-            .any(|scope| path_within_scope(node_path, scope))
-        {
+        if covered_by_cache_scope(node_path, &cache_scope_paths) {
             continue;
         }
 

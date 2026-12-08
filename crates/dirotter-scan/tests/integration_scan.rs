@@ -219,3 +219,83 @@ fn scan_finishes_when_directory_backlog_exceeds_throttle() {
         "scan should finish even when discovered directories exceed the throttle budget"
     );
 }
+
+#[test]
+fn quick_scan_preserves_wide_tree_and_nested_parents() {
+    use std::{fs, time::Duration};
+
+    let fixture = dirotter_testkit::FixtureTree::wide_tree(384).expect("wide tree");
+    for i in 0..24 {
+        let directory = fixture.root.join(format!("nested-{i}")).join("deep");
+        fs::create_dir_all(&directory).expect("nested directory");
+        fs::write(directory.join("leaf.bin"), b"nested").expect("nested file");
+        let staging = directory.join(".dirotter-staging");
+        fs::create_dir(&staging).expect("internal staging directory");
+        fs::write(staging.join("excluded.bin"), b"excluded").expect("staged file");
+    }
+
+    let handle = start_scan(
+        fixture.root.clone(),
+        ScanConfig {
+            deep_tasks_throttle: 4,
+            ..ScanConfig::for_mode(ScanMode::Quick)
+        },
+    );
+    while let Ok(event) = handle.events.recv_timeout(Duration::from_secs(5)) {
+        if let ScanEvent::Finished {
+            summary,
+            store,
+            errors,
+        } = event
+        {
+            assert!(errors.is_empty(), "unexpected scan errors: {errors:?}");
+            assert_eq!(summary.scanned_files, 408);
+            assert_eq!(summary.scanned_dirs, 48);
+            assert_eq!(summary.bytes_observed, 24_720);
+            assert_eq!(store.nodes.len(), 457);
+            for i in 0..24 {
+                let directory = fixture.root.join(format!("nested-{i}")).join("deep");
+                let parent = store.path_index[directory.to_string_lossy().as_ref()];
+                let file = store.path_index[directory.join("leaf.bin").to_string_lossy().as_ref()];
+                assert_eq!(store.nodes[file.0].parent, Some(parent));
+                assert_eq!(store.nodes[parent.0].size_subtree, 6);
+            }
+            return;
+        }
+    }
+    panic!("wide scan did not finish");
+}
+
+#[cfg(windows)]
+#[test]
+fn quick_scan_reads_current_size_for_both_hard_link_paths() {
+    use std::{fs, time::Duration};
+
+    let fixture = dirotter_testkit::FixtureTree::wide_tree(384).expect("wide tree");
+    let original = fixture.root.join("z-original.bin");
+    let alias = fixture.root.join("z-alias.bin");
+    fs::write(&original, [0]).expect("original file");
+    fs::hard_link(&original, &alias).expect("hard link on the test volume");
+    // NTFS can retain the original size in the directory entry for the alias.
+    fs::write(&original, [0; 1025]).expect("grow original through one link");
+
+    let handle = start_scan(fixture.root.clone(), ScanConfig::for_mode(ScanMode::Quick));
+    while let Ok(event) = handle.events.recv_timeout(Duration::from_secs(5)) {
+        if let ScanEvent::Finished {
+            summary,
+            store,
+            errors,
+        } = event
+        {
+            assert!(errors.is_empty(), "unexpected scan errors: {errors:?}");
+            assert_eq!(summary.scanned_files, 386);
+            assert_eq!(summary.bytes_observed, 26_626);
+            for path in [&original, &alias] {
+                let id = store.path_index[path.to_string_lossy().as_ref()];
+                assert_eq!(store.nodes[id.0].size_self, 1025, "{path:?}");
+            }
+            return;
+        }
+    }
+    panic!("hard-link scan did not finish");
+}

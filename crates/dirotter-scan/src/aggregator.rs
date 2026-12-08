@@ -1,29 +1,32 @@
 use crate::walker::EntryEvent;
-use crate::{BatchEntry, FullSnapshotView, LiveSnapshotView, SelectionState, SnapshotView};
-use dirotter_core::{NodeId, NodeKind, NodeStore, ScanErrorRecord, ScanSummary, SnapshotDelta};
+use crate::{
+    BatchEntry, FullSnapshotView, LiveSnapshotView, RankedPath, SelectionState, SnapshotView,
+};
+use dirotter_core::{
+    Node, NodeId, NodeKind, NodeStore, ScanErrorRecord, ScanSummary, SnapshotDelta,
+};
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub struct Aggregator {
-    pub store: NodeStore,
+    store: NodeStore,
     pub summary: ScanSummary,
     pub errors: Vec<ScanErrorRecord>,
     changed_since_snapshot: Vec<NodeId>,
-    root_path: Arc<str>,
     pending_by_parent: HashMap<Arc<str>, Vec<EntryEvent>>,
 }
 
 impl Aggregator {
     pub fn new(root_name: String, root_path: String) -> Self {
         let mut store = NodeStore::default();
-        store.add_node(None, root_name, root_path.clone(), NodeKind::Dir, 0);
+        let _ = store.append_scanned_node(None, &root_name, root_path.into(), NodeKind::Dir, 0);
         Self {
             store,
             summary: ScanSummary::default(),
             errors: Vec::new(),
             changed_since_snapshot: Vec::new(),
-            root_path: Arc::from(root_path),
             pending_by_parent: HashMap::new(),
         }
     }
@@ -34,84 +37,81 @@ impl Aggregator {
     }
 
     pub fn on_entry(&mut self, event: EntryEvent) -> Vec<BatchEntry> {
-        if self.store.path_index.contains_key(event.path.as_ref()) {
+        let Some(&parent) = self.store.path_index.get(event.parent_path.as_ref()) else {
+            if !self.store.path_index.contains_key(event.path.as_ref()) {
+                self.pending_by_parent
+                    .entry(Arc::clone(&event.parent_path))
+                    .or_default()
+                    .push(event);
+            }
             return Vec::new();
-        }
-
-        if !self
-            .store
-            .path_index
-            .contains_key(event.parent_path.as_ref())
-            && event.parent_path != self.root_path
-        {
-            self.pending_by_parent
-                .entry(event.parent_path.clone())
-                .or_default()
-                .push(event);
-            return Vec::new();
-        }
+        };
 
         let mut emitted = Vec::new();
-        let mut queue = vec![event];
-        while let Some(event) = queue.pop() {
-            if self.store.path_index.contains_key(event.path.as_ref()) {
-                continue;
-            }
-
-            let parent = self
-                .store
-                .path_index
-                .get(event.parent_path.as_ref())
-                .copied();
+        let mut queue = Vec::new();
+        let mut next = Some((event, parent));
+        while let Some((event, parent)) = next {
             let kind = if event.is_dir {
-                self.summary.scanned_dirs += 1;
                 NodeKind::Dir
             } else {
-                self.summary.scanned_files += 1;
-                self.summary.bytes_observed += event.size;
                 NodeKind::File
             };
-
-            let node_id = self.store.add_node(
-                parent,
-                event.name.as_ref().to_owned(),
-                event.path.as_ref().to_owned(),
+            if let Some(node_id) = self.store.append_scanned_node(
+                Some(parent),
+                &event.name,
+                Arc::clone(&event.path),
                 kind,
                 event.size,
-            );
-            self.changed_since_snapshot.push(node_id);
-
-            emitted.push(BatchEntry {
-                path: event.path.clone(),
-                is_dir: event.is_dir,
-                size: event.size,
-            });
-
-            if let Some(children) = self.pending_by_parent.remove(event.path.as_ref()) {
-                queue.extend(children);
+            ) {
+                if event.is_dir {
+                    self.summary.scanned_dirs += 1;
+                } else {
+                    self.summary.scanned_files += 1;
+                    self.summary.bytes_observed += event.size;
+                }
+                self.changed_since_snapshot.push(node_id);
+                if let Some(children) = self.pending_by_parent.remove(event.path.as_ref()) {
+                    queue.extend(children.into_iter().map(|child| (child, node_id)));
+                }
+                emitted.push(BatchEntry {
+                    path: event.path,
+                    is_dir: event.is_dir,
+                    size: event.size,
+                });
             }
+            next = queue.pop();
         }
 
         emitted
     }
 
-    pub fn make_snapshot_data(&mut self, include_full_tree: bool) -> (SnapshotDelta, SnapshotView) {
-        // The scan path is append-only, so ancestor aggregates stay current as nodes arrive.
-        // Snapshots only need to clear the "changed since last snapshot" markers.
-        self.store.clear_dirty();
+    fn snapshot_ranked_paths(
+        &self,
+        ranked: &[NodeId],
+        score: impl Fn(&Node) -> u64,
+    ) -> (Vec<NodeId>, Vec<RankedPath>) {
+        const SNAPSHOT_RANK_LIMIT: usize = 10;
+        let mut ids = ranked[..ranked.len().min(SNAPSHOT_RANK_LIMIT)].to_vec();
+        if ids.len() < SNAPSHOT_RANK_LIMIT {
+            // In this append-only store, a short cache contains every eligible node.
+            // Preserve the general ranker's descending node IDs for ties in this case.
+            ids.sort_unstable_by_key(|id| Reverse((score(&self.store.nodes[id.0]), id.0)));
+        }
+        let paths = ids
+            .iter()
+            .map(|id| {
+                let node = &self.store.nodes[id.0];
+                (Arc::clone(&node.path), score(node))
+            })
+            .collect();
+        (ids, paths)
+    }
 
-        let top_file_nodes = self.store.top_n_largest_files(10);
-        let top_dir_nodes = self.store.largest_dirs(10);
-        let top_files = top_file_nodes
-            .iter()
-            .map(|node| (node.path.clone(), node.size_self))
-            .collect::<Vec<_>>();
-        let top_dirs = top_dir_nodes
-            .iter()
-            .map(|node| (node.path.clone(), node.size_subtree))
-            .collect::<Vec<_>>();
-        let top_files_delta = top_file_nodes.iter().map(|node| node.id).collect();
-        let top_dirs_delta = top_dir_nodes.iter().map(|node| node.id).collect();
+    pub fn make_snapshot_data(&mut self, include_full_tree: bool) -> (SnapshotDelta, SnapshotView) {
+        let (top_files_delta, top_files) =
+            self.snapshot_ranked_paths(&self.store.top_file_ids, |node| node.size_self);
+        let (top_dirs_delta, top_dirs) =
+            self.snapshot_ranked_paths(&self.store.top_dir_ids, |node| node.size_subtree);
 
         let changed_nodes = std::mem::take(&mut self.changed_since_snapshot);
         let changed_node_count = changed_nodes.len();
@@ -200,6 +200,93 @@ mod tests {
             .store
             .path_index
             .contains_key(format!("{root}/a/b.txt").as_str()));
+    }
+
+    #[test]
+    fn reuses_entry_path_for_the_store_and_batch() {
+        let mut aggr = Aggregator::new("root".into(), "/tmp/root".into());
+        let path: Arc<str> = "/tmp/root/a.bin".into();
+        let entry = EntryEvent {
+            path: Arc::clone(&path),
+            parent_path: "/tmp/root".into(),
+            name: "a.bin".into(),
+            is_dir: false,
+            size: 7,
+            metadata_backlog: 0,
+        };
+
+        let batch = aggr.on_entry(entry.clone());
+        let (indexed_path, id) = aggr.store.path_index.get_key_value(path.as_ref()).unwrap();
+        assert!(Arc::ptr_eq(&batch[0].path, &path));
+        assert!(Arc::ptr_eq(&aggr.store.nodes[id.0].path, &path));
+        assert!(Arc::ptr_eq(indexed_path, &path));
+
+        assert!(aggr.on_entry(entry).is_empty());
+        assert_eq!(aggr.summary.scanned_files, 1);
+        assert_eq!(aggr.summary.bytes_observed, 7);
+    }
+
+    #[test]
+    fn live_and_final_rankings_keep_tie_order() {
+        let root = "/tmp/root";
+        let mut aggr = Aggregator::new("root".into(), root.into());
+        for name in ["a", "b"] {
+            aggr.on_entry(EntryEvent {
+                path: format!("{root}/{name}").into(),
+                parent_path: root.into(),
+                name: name.into(),
+                is_dir: true,
+                size: 0,
+                metadata_backlog: 0,
+            });
+        }
+
+        for idx in 0..10 {
+            let folder = if idx % 2 == 0 { "a" } else { "b" };
+            let name = format!("file_{idx}.bin");
+            aggr.on_entry(EntryEvent {
+                path: format!("{root}/{folder}/{name}").into(),
+                parent_path: format!("{root}/{folder}").into(),
+                name: name.into(),
+                is_dir: false,
+                size: 5,
+                metadata_backlog: 0,
+            });
+            if idx == 8 {
+                let (delta, _) = aggr.make_snapshot_data(false);
+                assert_eq!(
+                    delta.top_files_delta,
+                    (3..12).rev().map(NodeId).collect::<Vec<_>>()
+                );
+                assert_eq!(delta.top_dirs_delta, [NodeId(0), NodeId(1), NodeId(2)]);
+            }
+        }
+
+        let (summary, store, errors, delta, view) = aggr.finalize();
+        assert!(errors.is_empty());
+        assert_eq!(summary.scanned_files, 10);
+        assert_eq!(summary.scanned_dirs, 2);
+        assert_eq!(summary.bytes_observed, 50);
+        assert_eq!(store.nodes[0].size_subtree, 50);
+        assert_eq!(store.nodes[0].file_count, 10);
+        assert!(store.nodes.iter().all(|node| !node.dirty));
+        assert_eq!(delta.changed_nodes, [NodeId(12)]);
+        assert_eq!(
+            delta.top_files_delta,
+            (3..13).map(NodeId).collect::<Vec<_>>()
+        );
+        assert_eq!(delta.top_dirs_delta, [NodeId(0), NodeId(2), NodeId(1)]);
+        let SnapshotView::Live(view) = view else {
+            panic!("expected live final snapshot view");
+        };
+        assert_eq!(
+            view.top_dirs,
+            [
+                (root.into(), 50),
+                ("/tmp/root/b".into(), 25),
+                ("/tmp/root/a".into(), 25)
+            ]
+        );
     }
 
     #[test]

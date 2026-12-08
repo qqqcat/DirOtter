@@ -39,7 +39,7 @@ pub(super) fn ui_nav(app: &mut DirOtterNativeApp, ui: &mut egui::Ui) {
             )
             .clicked()
         {
-            app.page = p;
+            app.navigate_to(p);
         }
     }
 

@@ -201,10 +201,10 @@ pub(super) fn render_overview_hero(app: &mut DirOtterNativeApp, ui: &mut egui::U
             "Start from a drive button, or adjust the root path and scan mode first.",
         )
     };
-    let current_scope = if app.root_input.trim().is_empty() {
+    let current_scope = if app.result_root().trim().is_empty() {
         app.t("未设置", "Not set").to_string()
     } else {
-        truncate_middle(&app.root_input, 44)
+        truncate_middle(app.result_root(), 44)
     };
     let scope_mode_title = app.t("当前范围与模式", "Current Scope & Mode").to_string();
     let root_label = app.t("根目录", "Root path").to_string();
@@ -526,7 +526,7 @@ pub(super) fn render_scan_target_card(app: &mut DirOtterNativeApp, ui: &mut egui
             );
         ui.add_space(12.0);
         if ui
-            .add_enabled_ui(!app.scan_active(), |ui| {
+            .add_enabled_ui(!app.scan_active() && !app.delete_active(), |ui| {
                 sized_primary_button(
                     ui,
                     ui.available_width(),
@@ -592,7 +592,7 @@ pub(super) fn render_scan_target_card(app: &mut DirOtterNativeApp, ui: &mut egui
                         format_bytes(volume.total_bytes)
                     );
                     let response = ui
-                        .add_enabled_ui(!app.scan_active(), |ui| {
+                        .add_enabled_ui(!app.scan_active() && !app.delete_active(), |ui| {
                             sized_selectable(ui, 156.0, selected, &label)
                         })
                         .inner
@@ -705,7 +705,7 @@ pub(super) fn render_scan_target_card(app: &mut DirOtterNativeApp, ui: &mut egui
 
         ui.add_space(14.0);
         let scan_only_response = ui
-            .add_enabled_ui(!app.scan_active(), |ui| {
+            .add_enabled_ui(!app.scan_active() && !app.delete_active(), |ui| {
                 sized_button(ui, ui.available_width(), app.t("仅执行扫描", "Scan Only"))
             })
             .inner

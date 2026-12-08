@@ -2,9 +2,10 @@ use crate::{cleanup, CleanupAnalysis, DeleteRequestScope, SelectedTarget};
 use dirotter_actions::{
     execute_plan_with_progress, DeletionPlan, ExecutionMode, ExecutionProgress, ExecutionReport,
 };
-use dirotter_core::{NodeId, NodeStore, ScanErrorRecord, ScanSummary};
+use dirotter_core::{NodeId, NodeKind, NodeStore, ScanErrorRecord, ScanSummary};
 use dirotter_scan::RankedPath;
 use eframe::egui;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -351,6 +352,7 @@ pub(crate) fn start_result_store_load_session(
     ctx: egui::Context,
     session_root: PathBuf,
     root: String,
+    deleted_targets: Vec<SelectedTarget>,
 ) -> ResultStoreLoadSession {
     let relay = Arc::new(Mutex::new(ResultStoreLoadRelayState::default()));
     let relay_state = Arc::clone(&relay);
@@ -359,7 +361,15 @@ pub(crate) fn start_result_store_load_session(
             dirotter_cache::CacheStore::load_snapshot_from_session_root(&session_root, &root);
         let payload = match loaded {
             Ok(Some(store)) => {
-                let summary = summarize_store(Some(&store));
+                let store = if deleted_targets.is_empty() {
+                    store
+                } else {
+                    let remaining =
+                        rebuild_store_without_targets(&store, &deleted_targets).unwrap_or_default();
+                    drop(store);
+                    remaining
+                };
+                let summary = Some(summarize_store(Some(&store)).unwrap_or_default());
                 let top_files: Vec<RankedPath> = store
                     .top_n_largest_files(32)
                     .into_iter()
@@ -499,15 +509,33 @@ fn rebuild_store_without_targets(
     store: &NodeStore,
     targets: &[SelectedTarget],
 ) -> Option<NodeStore> {
+    let target_paths: HashSet<_> = targets.iter().map(|target| target.path.as_ref()).collect();
+    let target_dirs: HashSet<_> = targets
+        .iter()
+        .filter(|target| target.kind == NodeKind::Dir)
+        .map(|target| target.path.as_ref())
+        .collect();
     let mut next = NodeStore::default();
     let mut id_map: std::collections::HashMap<NodeId, NodeId> = std::collections::HashMap::new();
 
     for node in &store.nodes {
         let node_path = store.node_path(node);
-        if path_matches_any_target(node_path, targets) {
+        if target_paths.contains(node_path)
+            || (!target_dirs.is_empty()
+                && node_path
+                    .match_indices(['\\', '/'])
+                    .any(|(offset, _)| target_dirs.contains(&node_path[..offset])))
+        {
             continue;
         }
-        let parent = node.parent.and_then(|old_id| id_map.get(&old_id).copied());
+        let parent = if let Some(old_id) = node.parent {
+            let Some(parent) = id_map.get(&old_id).copied() else {
+                continue;
+            };
+            Some(parent)
+        } else {
+            None
+        };
         let new_id = next.add_node(
             parent,
             store.node_name(node).to_string(),
@@ -526,12 +554,14 @@ fn rebuild_store_without_targets(
     Some(next)
 }
 
-fn summarize_store(store: Option<&NodeStore>) -> Option<ScanSummary> {
+pub(crate) fn summarize_store(store: Option<&NodeStore>) -> Option<ScanSummary> {
     let store = store?;
     let root = store.nodes.iter().find(|node| node.parent.is_none())?;
     Some(ScanSummary {
         scanned_files: root.file_count,
-        scanned_dirs: root.dir_count,
+        scanned_dirs: root
+            .dir_count
+            .saturating_sub(u64::from(root.kind == NodeKind::Dir)),
         bytes_observed: root.size_subtree.max(root.size_self),
         error_count: 0,
     })

@@ -4,6 +4,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const COLLECTION_PERIOD_MS: u64 = 500;
+const NANOS_PER_MILLISECOND: u64 = 1_000_000;
 
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 static LAST_COLLECTION_TICK_MS: AtomicU64 = AtomicU64::new(0);
@@ -32,9 +33,9 @@ static DUP_HASH_ELAPSED_MS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static UI_FRAMES_TOTAL: AtomicU64 = AtomicU64::new(0);
 static UI_DROPPED_BATCH_TOTAL: AtomicU64 = AtomicU64::new(0);
 static UI_DROPPED_SNAPSHOT_TOTAL: AtomicU64 = AtomicU64::new(0);
-static WALKER_RECV_BLOCKED_MS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static WALKER_SEND_NS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static WALKER_RECV_BLOCKED_SAMPLES: AtomicU64 = AtomicU64::new(0);
-static AGGREGATOR_PROCESSING_MS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static AGGREGATOR_PROCESSING_NS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static AGGREGATOR_PROCESSING_SAMPLES: AtomicU64 = AtomicU64::new(0);
 static BATCH_FLUSH_ITEMS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static BATCH_FLUSH_EVENTS_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -43,8 +44,24 @@ static CANCELLED_SCAN_TOTAL: AtomicU64 = AtomicU64::new(0);
 static FINISHED_PAYLOAD_BYTES_TOTAL: AtomicU64 = AtomicU64::new(0);
 static FINISHED_NODE_COUNT_TOTAL: AtomicU64 = AtomicU64::new(0);
 static FINISHED_SCAN_TOTAL: AtomicU64 = AtomicU64::new(0);
+static LAST_SCAN_PIPELINE: Mutex<Option<ScanPipelineTimings>> = Mutex::new(None);
 
 static ACTION_AUDIT_RING: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ScanPipelineTimings {
+    // Walker durations are summed across workers, so they can overlap in wall time.
+    pub directory_io_ns: u64,
+    pub metadata_io_ns: u64,
+    pub metadata_queries: u64,
+    pub parallel_metadata_batches: u64,
+    pub walker_send_ns: u64,
+    pub walker_sends: u64,
+    pub aggregate_ns: u64,
+    pub aggregate_entries: u64,
+    pub enumerate_and_aggregate_ns: u64,
+    pub finalize_ns: u64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct TelemetrySnapshot {
@@ -72,6 +89,7 @@ pub struct TelemetrySnapshot {
     pub ui_dropped_snapshots: u64,
     pub avg_walker_recv_blocked_ms: u64,
     pub avg_aggregator_processing_ms: u64,
+    pub last_scan_pipeline: Option<ScanPipelineTimings>,
     pub avg_batch_flush_size: u64,
     pub cancelled_scans: u64,
     pub avg_cancelled_scan_latency_ms: u64,
@@ -251,13 +269,27 @@ pub fn record_ui_backpressure(dropped_batches: u64, dropped_snapshots: u64) {
 }
 
 pub fn record_walker_recv_blocked(elapsed_ms: u64) {
-    WALKER_RECV_BLOCKED_MS_TOTAL.fetch_add(elapsed_ms, Ordering::Relaxed);
+    WALKER_SEND_NS_TOTAL.fetch_add(
+        elapsed_ms.saturating_mul(NANOS_PER_MILLISECOND),
+        Ordering::Relaxed,
+    );
     WALKER_RECV_BLOCKED_SAMPLES.fetch_add(1, Ordering::Relaxed);
 }
 
 pub fn record_aggregator_processing(elapsed_ms: u64) {
-    AGGREGATOR_PROCESSING_MS_TOTAL.fetch_add(elapsed_ms, Ordering::Relaxed);
+    AGGREGATOR_PROCESSING_NS_TOTAL.fetch_add(
+        elapsed_ms.saturating_mul(NANOS_PER_MILLISECOND),
+        Ordering::Relaxed,
+    );
     AGGREGATOR_PROCESSING_SAMPLES.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn record_scan_pipeline(timings: ScanPipelineTimings) {
+    WALKER_SEND_NS_TOTAL.fetch_add(timings.walker_send_ns, Ordering::Relaxed);
+    WALKER_RECV_BLOCKED_SAMPLES.fetch_add(timings.walker_sends, Ordering::Relaxed);
+    AGGREGATOR_PROCESSING_NS_TOTAL.fetch_add(timings.aggregate_ns, Ordering::Relaxed);
+    AGGREGATOR_PROCESSING_SAMPLES.fetch_add(timings.aggregate_entries, Ordering::Relaxed);
+    *LAST_SCAN_PIPELINE.lock().expect("scan pipeline metrics") = Some(timings);
 }
 
 pub fn record_batch_flush_size(size: usize) {
@@ -383,13 +415,18 @@ pub fn snapshot() -> TelemetrySnapshot {
         avg_walker_recv_blocked_ms: if walker_recv_samples == 0 {
             0
         } else {
-            WALKER_RECV_BLOCKED_MS_TOTAL.load(Ordering::Relaxed) / walker_recv_samples
+            WALKER_SEND_NS_TOTAL.load(Ordering::Relaxed)
+                / walker_recv_samples
+                / NANOS_PER_MILLISECOND
         },
         avg_aggregator_processing_ms: if aggregator_samples == 0 {
             0
         } else {
-            AGGREGATOR_PROCESSING_MS_TOTAL.load(Ordering::Relaxed) / aggregator_samples
+            AGGREGATOR_PROCESSING_NS_TOTAL.load(Ordering::Relaxed)
+                / aggregator_samples
+                / NANOS_PER_MILLISECOND
         },
+        last_scan_pipeline: *LAST_SCAN_PIPELINE.lock().expect("scan pipeline metrics"),
         avg_batch_flush_size: if batch_flushes == 0 {
             0
         } else {
@@ -493,6 +530,21 @@ mod tests {
         assert!(s.avg_finished_node_count >= 1);
         assert_eq!(s.collection_period_ms, COLLECTION_PERIOD_MS);
         assert!(!action_audit_tail(1).is_empty());
+
+        let pipeline = ScanPipelineTimings {
+            directory_io_ns: 250_100,
+            metadata_io_ns: 375_200,
+            metadata_queries: 15,
+            parallel_metadata_batches: 2,
+            walker_send_ns: 425_300,
+            walker_sends: 2,
+            aggregate_ns: 445_400,
+            aggregate_entries: 15,
+            enumerate_and_aggregate_ns: 950_500,
+            finalize_ns: 150_600,
+        };
+        record_scan_pipeline(pipeline);
+        assert_eq!(snapshot().last_scan_pipeline, Some(pipeline));
     }
 
     #[test]

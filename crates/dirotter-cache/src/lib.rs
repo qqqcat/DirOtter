@@ -1,15 +1,18 @@
-use dirotter_core::NodeStore;
+use dirotter_core::{Node, NodeId, NodeStore, StringId};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SETTINGS_SCHEMA_VERSION: u32 = 1;
 use std::sync::atomic::{AtomicU64, Ordering};
 const TRANSIENT_STORAGE_MAX_AGE: Duration = Duration::from_secs(60 * 60 * 24);
+const COMPACT_SNAPSHOT_HEADER: &[u8] = b"DFSNAP\x01";
 static TEST_SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageErrorKind {
@@ -54,6 +57,85 @@ impl Default for SettingsDocument {
             values: BTreeMap::new(),
         }
     }
+}
+
+#[derive(Serialize)]
+struct SnapshotRef<'a> {
+    nodes: &'a [Node],
+    children: &'a HashMap<NodeId, Vec<NodeId>>,
+    names: SnapshotNames<'a>,
+    rc_tracker: &'a HashMap<StringId, usize>,
+    top_file_ids: &'a [NodeId],
+    top_dir_ids: &'a [NodeId],
+}
+
+struct SnapshotNames<'a>(&'a NodeStore);
+
+impl Serialize for SnapshotNames<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.string_pool.iter().map(|name| name.as_str()))
+    }
+}
+
+#[derive(Deserialize)]
+struct SnapshotData {
+    nodes: Vec<Node>,
+    children: HashMap<NodeId, Vec<NodeId>>,
+    names: Vec<String>,
+    rc_tracker: HashMap<StringId, usize>,
+    top_file_ids: Vec<NodeId>,
+    top_dir_ids: Vec<NodeId>,
+}
+
+impl SnapshotData {
+    fn into_store(self) -> Result<NodeStore, StorageError> {
+        let mut store = NodeStore {
+            path_index: HashMap::with_capacity(self.nodes.len()),
+            string_index: HashMap::with_capacity(self.names.len()),
+            nodes: self.nodes,
+            children: self.children,
+            string_pool: self.names.into_iter().map(Into::into).collect(),
+            rc_tracker: self.rc_tracker,
+            top_file_ids: self.top_file_ids,
+            top_dir_ids: self.top_dir_ids,
+        };
+        for (index, node) in store.nodes.iter().enumerate() {
+            if node.id != NodeId(index)
+                || node.name_id.0 >= store.string_pool.len()
+                || store
+                    .path_index
+                    .insert(node.path.clone(), node.id)
+                    .is_some()
+            {
+                return Err(decode_err("invalid node or duplicate path in snapshot"));
+            }
+        }
+        for (index, name) in store.string_pool.iter().enumerate() {
+            if store
+                .string_index
+                .insert(name.clone(), StringId(index))
+                .is_some()
+            {
+                return Err(decode_err("duplicate name in snapshot string pool"));
+            }
+        }
+        Ok(store)
+    }
+}
+
+fn indexes_can_be_rebuilt(store: &NodeStore) -> bool {
+    store.path_index.len() == store.nodes.len()
+        && store.string_index.len() == store.string_pool.len()
+        && store.nodes.iter().enumerate().all(|(index, node)| {
+            node.id == NodeId(index)
+                && node.name_id.0 < store.string_pool.len()
+                && store.path_index.get(node.path.as_ref()) == Some(&node.id)
+        })
+        && store
+            .string_pool
+            .iter()
+            .enumerate()
+            .all(|(index, name)| store.string_index.get(name.as_str()) == Some(&StringId(index)))
 }
 
 pub struct CacheStore {
@@ -141,11 +223,41 @@ impl CacheStore {
     }
 
     pub fn save_snapshot(&self, root: &str, store: &NodeStore) -> Result<(), StorageError> {
-        let encoded = bincode::serialize(store)
-            .map_err(|err| StorageError::new(StorageErrorKind::Encode, err.to_string()))?;
-        let compressed = zstd::stream::encode_all(encoded.as_slice(), 3)
-            .map_err(|err| StorageError::new(StorageErrorKind::Encode, err.to_string()))?;
-        self.write_file_atomically(&snapshot_path_for(&self.session_root, root), &compressed)
+        let path = snapshot_path_for(&self.session_root, root);
+        self.write_file_atomically(&path, |file| {
+            let compact = indexes_can_be_rebuilt(store);
+            if compact {
+                file.write_all(COMPACT_SNAPSHOT_HEADER).map_err(io_err)?;
+            }
+            let mut encoder = zstd::stream::write::Encoder::new(file, 3).map_err(encode_err)?;
+            encoder.include_checksum(true).map_err(encode_err)?;
+            let mut writer = BufWriter::new(encoder);
+            if compact {
+                bincode::serialize_into(
+                    &mut writer,
+                    &SnapshotRef {
+                        nodes: &store.nodes,
+                        children: &store.children,
+                        names: SnapshotNames(store),
+                        rc_tracker: &store.rc_tracker,
+                        top_file_ids: &store.top_file_ids,
+                        top_dir_ids: &store.top_dir_ids,
+                    },
+                )
+            } else {
+                // A caller can keep additional path indexes through upsert_resolved_node.
+                bincode::serialize_into(&mut writer, store)
+            }
+            .map_err(|error| match *error {
+                bincode::ErrorKind::Io(error) => io_err(error),
+                error => encode_err(error),
+            })?;
+            let encoder = writer
+                .into_inner()
+                .map_err(|err| io_err(err.into_error()))?;
+            encoder.finish().map_err(io_err)?;
+            Ok(())
+        })
     }
 
     pub fn load_latest_snapshot(&self, root: &str) -> Result<Option<NodeStore>, StorageError> {
@@ -157,15 +269,31 @@ impl CacheStore {
         root: &str,
     ) -> Result<Option<NodeStore>, StorageError> {
         let path = snapshot_path_for(session_root.as_ref(), root);
-        if !path.exists() {
-            return Ok(None);
+        let file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(io_err(err)),
+        };
+        let mut file = BufReader::new(file);
+        let mut header = [0; COMPACT_SNAPSHOT_HEADER.len()];
+        let compact = match file.read_exact(&mut header) {
+            Ok(()) => header == COMPACT_SNAPSHOT_HEADER,
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => false,
+            Err(err) => return Err(io_err(err)),
+        };
+        if compact {
+            let decoder = zstd::stream::read::Decoder::with_buffer(file).map_err(decode_err)?;
+            let mut reader = BufReader::new(decoder);
+            let snapshot: SnapshotData =
+                bincode::deserialize_from(&mut reader).map_err(decode_err)?;
+            if !reader.fill_buf().map_err(decode_err)?.is_empty() {
+                return Err(decode_err("trailing data in snapshot"));
+            }
+            return snapshot.into_store().map(Some);
         }
-        let compressed = fs::read(&path).map_err(io_err)?;
-        let decoded = zstd::stream::decode_all(compressed.as_slice())
-            .map_err(|err| StorageError::new(StorageErrorKind::Decode, err.to_string()))?;
-        let store = bincode::deserialize(&decoded)
-            .map_err(|err| StorageError::new(StorageErrorKind::Decode, err.to_string()))?;
-        Ok(Some(store))
+        file.seek(SeekFrom::Start(0)).map_err(io_err)?;
+        let decoded = zstd::stream::decode_all(file).map_err(decode_err)?;
+        bincode::deserialize(&decoded).map(Some).map_err(decode_err)
     }
 
     fn read_settings_document(&self) -> Result<SettingsDocument, StorageError> {
@@ -180,29 +308,36 @@ impl CacheStore {
     fn write_settings_document(&self, doc: &SettingsDocument) -> Result<(), StorageError> {
         let payload = serde_json::to_vec_pretty(doc)
             .map_err(|err| StorageError::new(StorageErrorKind::Encode, err.to_string()))?;
-        self.write_file_atomically(&self.settings_path, &payload)
+        self.write_file_atomically(&self.settings_path, |file| {
+            file.write_all(&payload).map_err(io_err)
+        })
     }
 
-    fn write_file_atomically(&self, path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
+    fn write_file_atomically(
+        &self,
+        path: &Path,
+        write: impl FnOnce(&mut fs::File) -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(io_err)?;
         }
         let temp_path = path.with_extension(format!(
-            "{}tmp",
-            path.extension()
-                .and_then(|ext| ext.to_str())
-                .map(|ext| format!("{ext}."))
-                .unwrap_or_default()
+            "tmp-{}-{}",
+            std::process::id(),
+            TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed),
         ));
-        fs::write(&temp_path, bytes).map_err(io_err)?;
-        fs::rename(&temp_path, path).or_else(|rename_err| {
-            if path.exists() {
-                fs::remove_file(path).map_err(io_err)?;
-                fs::rename(&temp_path, path).map_err(io_err)
-            } else {
-                Err(io_err(rename_err))
-            }
-        })
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .map_err(io_err)?;
+        let result = write(&mut file);
+        drop(file);
+        let result = result.and_then(|()| fs::rename(&temp_path, path).map_err(io_err));
+        if result.is_err() {
+            let _ = fs::remove_file(&temp_path);
+        }
+        result
     }
 }
 
@@ -221,6 +356,14 @@ impl Drop for CacheStore {
 
 fn io_err(err: std::io::Error) -> StorageError {
     StorageError::new(StorageErrorKind::Io, err.to_string())
+}
+
+fn encode_err(err: impl fmt::Display) -> StorageError {
+    StorageError::new(StorageErrorKind::Encode, err.to_string())
+}
+
+fn decode_err(err: impl fmt::Display) -> StorageError {
+    StorageError::new(StorageErrorKind::Decode, err.to_string())
 }
 
 fn snapshot_path_for(session_root: &Path, root: &str) -> PathBuf {
@@ -357,5 +500,149 @@ mod tests {
 
         assert_eq!(loaded.nodes[0].size_subtree, 2);
         assert_eq!(loaded.nodes.len(), 1);
+    }
+
+    #[test]
+    fn scan_snapshot_stores_paths_once_and_round_trips_indexes() {
+        let cache = CacheStore::for_tests().expect("cache");
+        let root_path = r"C:\project\workspace\build-output";
+        let mut tree = NodeStore::default();
+        let root = tree.add_node(
+            None,
+            "build-output".into(),
+            root_path.into(),
+            NodeKind::Dir,
+            0,
+        );
+        for i in 0..512 {
+            let name = format!("generated-content-{i:04}.bin");
+            tree.add_node(
+                Some(root),
+                name.clone(),
+                format!(r"{root_path}\{name}"),
+                NodeKind::File,
+                i % 7,
+            );
+        }
+        let legacy = zstd::stream::encode_all(bincode::serialize(&tree).unwrap().as_slice(), 3)
+            .expect("encode legacy snapshot");
+
+        cache
+            .save_snapshot(root_path, &tree)
+            .expect("save snapshot");
+        let disk_size = fs::metadata(snapshot_path_for(cache.session_root(), root_path))
+            .expect("snapshot metadata")
+            .len();
+        assert!(
+            disk_size < legacy.len() as u64,
+            "scan snapshot stores {disk_size} bytes, legacy stores {}",
+            legacy.len()
+        );
+        let restored = cache.load_latest_snapshot(root_path).unwrap().unwrap();
+        assert_eq!(
+            restored.nodes[root.0].size_subtree,
+            tree.nodes[root.0].size_subtree
+        );
+        assert_eq!(restored.path_index, tree.path_index);
+        assert_eq!(restored.children, tree.children);
+        assert_eq!(restored.string_index, tree.string_index);
+        assert_eq!(restored.rc_tracker, tree.rc_tracker);
+        assert_eq!(restored.top_file_ids, tree.top_file_ids);
+    }
+
+    #[test]
+    fn reads_unversioned_snapshot() {
+        let cache = CacheStore::for_tests().expect("cache");
+        let root_path = r"C:\legacy";
+        let mut tree = NodeStore::default();
+        let root = tree.add_node(None, "legacy".into(), root_path.into(), NodeKind::Dir, 0);
+        tree.add_node(
+            Some(root),
+            "saved.bin".into(),
+            r"C:\legacy\saved.bin".into(),
+            NodeKind::File,
+            17,
+        );
+        let encoded = bincode::serialize(&tree).unwrap();
+        let compressed = zstd::stream::encode_all(encoded.as_slice(), 3).unwrap();
+        fs::write(
+            snapshot_path_for(cache.session_root(), root_path),
+            compressed,
+        )
+        .unwrap();
+
+        let restored = cache.load_latest_snapshot(root_path).unwrap().unwrap();
+        assert_eq!(restored.nodes[root.0].size_subtree, 17);
+        assert_eq!(restored.path_index, tree.path_index);
+        assert_eq!(restored.children, tree.children);
+    }
+
+    #[test]
+    fn retains_additional_path_keys_in_snapshots() {
+        let cache = CacheStore::for_tests().expect("cache");
+        let root_path = r"C:\workspace";
+        let mut tree = NodeStore::default();
+        let original = tree.add_node(None, "workspace".into(), root_path.into(), NodeKind::Dir, 0);
+        let mut moved = tree.resolved_node(&tree.nodes[original.0]);
+        moved.path = r"C:\new-location".into();
+        tree.upsert_resolved_node(moved);
+
+        cache.save_snapshot(root_path, &tree).unwrap();
+
+        let restored = cache.load_latest_snapshot(root_path).unwrap().unwrap();
+        assert_eq!(restored.path_index.get(root_path), Some(&original));
+        assert_eq!(restored.path_index.get(r"C:\new-location"), Some(&original));
+    }
+
+    #[test]
+    fn failed_write_keeps_the_previous_snapshot() {
+        let cache = CacheStore::for_tests().expect("cache");
+        let root_path = r"C:\workspace";
+        let mut tree = NodeStore::default();
+        let root = tree.add_node(None, "workspace".into(), root_path.into(), NodeKind::Dir, 0);
+        tree.add_node(
+            Some(root),
+            "previous.txt".into(),
+            r"C:\workspace\previous.txt".into(),
+            NodeKind::File,
+            42,
+        );
+        cache.save_snapshot(root_path, &tree).unwrap();
+        let path = snapshot_path_for(cache.session_root(), root_path);
+
+        let error = cache
+            .write_file_atomically(&path, |file| {
+                file.write_all(b"incomplete snapshot").map_err(io_err)?;
+                Err(StorageError::new(StorageErrorKind::Io, "write interrupted"))
+            })
+            .unwrap_err();
+
+        assert_eq!(error.kind, StorageErrorKind::Io);
+        assert_eq!(fs::read_dir(cache.session_root()).unwrap().count(), 1);
+        let restored = cache.load_latest_snapshot(root_path).unwrap().unwrap();
+        assert_eq!(restored.nodes[root.0].size_subtree, 42);
+    }
+
+    #[test]
+    fn replaces_the_snapshot_for_the_same_root() {
+        let cache = CacheStore::for_tests().expect("cache");
+        let root_path = r"C:\workspace";
+        let mut tree = NodeStore::default();
+        let root = tree.add_node(None, "workspace".into(), root_path.into(), NodeKind::Dir, 0);
+        cache.save_snapshot(root_path, &tree).unwrap();
+
+        tree.add_node(
+            Some(root),
+            "new.bin".into(),
+            r"C:\workspace\new.bin".into(),
+            NodeKind::File,
+            11,
+        );
+        cache.save_snapshot(root_path, &tree).unwrap();
+
+        let restored = cache.load_latest_snapshot(root_path).unwrap().unwrap();
+        assert_eq!(restored.nodes[root.0].size_subtree, 11);
+        assert_eq!(restored.nodes.len(), 2);
+        assert_eq!(fs::read_dir(cache.session_root()).unwrap().count(), 1);
     }
 }

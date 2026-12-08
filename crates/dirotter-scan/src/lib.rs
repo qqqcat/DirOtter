@@ -217,11 +217,11 @@ pub(crate) struct ProfileTuning {
     pub snapshot_ms: u64,
     pub metadata_parallelism: usize,
     pub deep_tasks_throttle: usize,
+    pub parallel_directory_metadata: bool,
     pub error_retry_limit: u8,
     pub network_retry_backoff_ms: u64,
     pub large_dir_entry_threshold: usize,
     pub large_dir_backoff_ms: u64,
-    pub duplicate_scheduling_hint: usize,
     pub ui_backpressure_batch_budget: usize,
 }
 
@@ -277,11 +277,13 @@ impl ScanConfig {
             snapshot_ms: ((self.snapshot_ms.max(50) as f32) * snapshot_mult).round() as u64,
             metadata_parallelism,
             deep_tasks_throttle,
+            parallel_directory_metadata: cfg!(windows)
+                && matches!(self.profile, ScanProfile::Ssd)
+                && metadata_parallelism > 1,
             error_retry_limit: retry,
             network_retry_backoff_ms: retry_backoff,
             large_dir_entry_threshold: (batch_size * 8).clamp(256, 8192),
             large_dir_backoff_ms: large_dir_backoff,
-            duplicate_scheduling_hint: (deep_tasks_throttle / metadata_parallelism).max(1),
             ui_backpressure_batch_budget: (batch_size * 4).max(256),
         }
     }
@@ -299,7 +301,7 @@ fn classify_error(reason: &str) -> ErrorKind {
 }
 
 pub fn start_scan(root: PathBuf, config: ScanConfig) -> ScanHandle {
-    let tuning = config.tuned();
+    let mut tuning = config.tuned();
     let (tx, rx) = mpsc::sync_channel(tuning.ui_backpressure_batch_budget);
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_clone = Arc::clone(&cancel);
@@ -316,61 +318,65 @@ pub fn start_scan(root: PathBuf, config: ScanConfig) -> ScanHandle {
         let mut publisher = Publisher::new(tx, tuning.batch_size.max(1), tuning.snapshot_ms);
         publisher.send_planning(root_path.clone().into(), aggregator.summary.clone());
 
-        let (walker_tx, walker_rx) = mpsc::sync_channel(tuning.ui_backpressure_batch_budget);
+        tuning.parallel_directory_metadata =
+            tuning.parallel_directory_metadata && walker::is_local_windows_drive(&root);
+        let walker_queue_capacity = if tuning.parallel_directory_metadata {
+            tuning.ui_backpressure_batch_budget / walker::ENTRY_BATCH_SIZE
+        } else {
+            tuning.ui_backpressure_batch_budget
+        };
+        let (walker_tx, walker_rx) = mpsc::sync_channel(walker_queue_capacity);
         let walker_cancel = Arc::clone(&cancel_clone);
-        let walker_thread = std::thread::spawn(move || {
-            walker::walk_events(root, tuning, walker_cancel, walker_tx);
-        });
-
         let scan_started = Instant::now();
+        let walker_thread =
+            std::thread::spawn(move || walker::walk_events(root, tuning, walker_cancel, walker_tx));
         let mut cancelled_at: Option<Instant> = None;
+        let mut aggregate_ns = 0;
+        let mut aggregate_entries = 0;
         while let Ok(event) = walker_rx.recv() {
             if cancelled_at.is_none() && cancel_clone.load(Ordering::SeqCst) {
                 cancelled_at = Some(Instant::now());
             }
 
-            match event {
+            let (single, batch) = match event {
                 WalkerEvent::Error(err) => {
                     aggregator.on_error(err);
                     telemetry::record_scan_error();
+                    continue;
                 }
-                WalkerEvent::Entry {
-                    entry,
-                    send_blocked_ms,
-                } => {
-                    telemetry::record_walker_recv_blocked(send_blocked_ms as u64);
-
-                    let aggregator_started = Instant::now();
-                    let metadata_backlog = entry.metadata_backlog;
-                    let entries = aggregator.on_entry(entry);
-                    telemetry::record_aggregator_processing(
-                        aggregator_started.elapsed().as_millis() as u64,
-                    );
-                    for entry in entries {
-                        publisher.on_batch_entry(entry, &aggregator.summary, metadata_backlog);
-                        telemetry::record_scan_item();
-                    }
-
-                    if publisher.should_emit_snapshot() {
-                        let snapshot_start = Instant::now();
-                        let (delta, view) = aggregator.make_snapshot_data(false);
-                        telemetry::record_snapshot_view(
-                            view.changed_node_count() as u64,
-                            view.materialized_node_count() as u64,
-                            view.ranked_item_count() as u64,
-                            view.estimated_text_bytes(),
-                        );
-                        publisher.send_snapshot_if_due(delta, view);
-                        telemetry::record_snapshot();
-                        telemetry::record_snapshot_commit(
-                            snapshot_start.elapsed().as_millis() as u64
-                        );
-                    }
+                WalkerEvent::Entry(entry) => (Some(entry), Vec::new()),
+                WalkerEvent::Entries(entries) => (None, entries),
+            };
+            for entry in single.into_iter().chain(batch) {
+                let started = Instant::now();
+                let metadata_backlog = entry.metadata_backlog;
+                let entries = aggregator.on_entry(entry);
+                aggregate_ns += started.elapsed().as_nanos() as u64;
+                aggregate_entries += 1;
+                for entry in entries {
+                    publisher.on_batch_entry(entry, &aggregator.summary, metadata_backlog);
+                    telemetry::record_scan_item();
                 }
+            }
+
+            if publisher.should_emit_snapshot() {
+                let snapshot_start = Instant::now();
+                let (delta, view) = aggregator.make_snapshot_data(false);
+                telemetry::record_snapshot_view(
+                    view.changed_node_count() as u64,
+                    view.materialized_node_count() as u64,
+                    view.ranked_item_count() as u64,
+                    view.estimated_text_bytes(),
+                );
+                publisher.send_snapshot_if_due(delta, view);
+                telemetry::record_snapshot();
+                telemetry::record_snapshot_commit(snapshot_start.elapsed().as_millis() as u64);
             }
         }
 
-        let _ = walker_thread.join();
+        let walker_timings = walker_thread.join().unwrap_or_default();
+        let enumerate_and_aggregate_ns = scan_started.elapsed().as_nanos() as u64;
+        let finalize_started = Instant::now();
 
         publisher.flush_batch();
         let (summary, final_store, errors, final_delta, final_view) = aggregator.finalize();
@@ -384,6 +390,18 @@ pub fn start_scan(root: PathBuf, config: ScanConfig) -> ScanHandle {
             final_view.ranked_item_count() as u64,
             final_view.estimated_text_bytes(),
         );
+        telemetry::record_scan_pipeline(telemetry::ScanPipelineTimings {
+            directory_io_ns: walker_timings.directory_io_ns,
+            metadata_io_ns: walker_timings.metadata_io_ns,
+            metadata_queries: walker_timings.metadata_queries,
+            parallel_metadata_batches: walker_timings.parallel_metadata_batches,
+            walker_send_ns: walker_timings.send_ns,
+            walker_sends: walker_timings.sends,
+            aggregate_ns,
+            aggregate_entries,
+            enumerate_and_aggregate_ns,
+            finalize_ns: finalize_started.elapsed().as_nanos() as u64,
+        });
 
         if cancel_clone.load(Ordering::SeqCst) {
             let cancel_elapsed = cancelled_at

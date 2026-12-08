@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{hash_map::Entry, BinaryHeap, HashMap};
 use std::sync::Arc;
 
 mod error;
@@ -138,38 +138,60 @@ impl NodeStore {
         if !matches!(self.nodes[node_id.0].kind, NodeKind::File) {
             return;
         }
-        let score = self.nodes[node_id.0].size_self;
         if let Some(pos) = self.top_file_ids.iter().position(|id| *id == node_id) {
             self.top_file_ids.remove(pos);
         }
-        let insert_at = self
-            .top_file_ids
-            .iter()
-            .position(|id| self.nodes[id.0].size_self < score)
-            .unwrap_or(self.top_file_ids.len());
-        self.top_file_ids.insert(insert_at, node_id);
-        if self.top_file_ids.len() > TOP_CACHE_SIZE {
+        self.insert_top_file(node_id);
+    }
+
+    fn insert_top_file(&mut self, node_id: NodeId) {
+        let score = self.nodes[node_id.0].size_self;
+        if self.top_file_ids.len() == TOP_CACHE_SIZE {
+            let last = self.top_file_ids[TOP_CACHE_SIZE - 1];
+            if self.nodes[last.0].size_self >= score {
+                return;
+            }
             self.top_file_ids.pop();
         }
+        let insert_at = self
+            .top_file_ids
+            .partition_point(|id| self.nodes[id.0].size_self >= score);
+        self.top_file_ids.insert(insert_at, node_id);
     }
 
     fn update_top_dir_cache(&mut self, node_id: NodeId) {
         if !matches!(self.nodes[node_id.0].kind, NodeKind::Dir) {
             return;
         }
-        let score = self.nodes[node_id.0].size_subtree;
+        if self.top_dir_ids.first() == Some(&node_id)
+            && self
+                .top_dir_ids
+                .get(1)
+                .is_none_or(|id| self.nodes[node_id.0].size_subtree > self.nodes[id.0].size_subtree)
+        {
+            return;
+        }
         if let Some(pos) = self.top_dir_ids.iter().position(|id| *id == node_id) {
             self.top_dir_ids.remove(pos);
         }
+        self.insert_top_dir(node_id);
+    }
+
+    fn insert_top_dir(&mut self, node_id: NodeId) {
+        let score = self.nodes[node_id.0].size_subtree;
+        // Several ancestors may have new scores before their cache positions are updated.
         let insert_at = self
             .top_dir_ids
             .iter()
             .position(|id| self.nodes[id.0].size_subtree < score)
             .unwrap_or(self.top_dir_ids.len());
-        self.top_dir_ids.insert(insert_at, node_id);
-        if self.top_dir_ids.len() > TOP_CACHE_SIZE {
+        if insert_at == TOP_CACHE_SIZE {
+            return;
+        }
+        if self.top_dir_ids.len() == TOP_CACHE_SIZE {
             self.top_dir_ids.pop();
         }
+        self.top_dir_ids.insert(insert_at, node_id);
     }
 
     fn update_top_dirs_for_ancestors(&mut self, node_id: NodeId) {
@@ -186,11 +208,9 @@ impl NodeStore {
         for idx in 0..self.nodes.len() {
             let kind = self.nodes[idx].kind;
             let node_id = self.nodes[idx].id;
-            if matches!(kind, NodeKind::File) {
-                self.update_top_file_cache(node_id);
-            }
-            if matches!(kind, NodeKind::Dir) {
-                self.update_top_dir_cache(node_id);
+            match kind {
+                NodeKind::File => self.insert_top_file(node_id),
+                NodeKind::Dir => self.insert_top_dir(node_id),
             }
         }
     }
@@ -224,33 +244,62 @@ impl NodeStore {
         if let Some(id) = self.path_index.get(path.as_str()) {
             return *id;
         }
-        let id = NodeId(self.nodes.len());
-        let name_id = self.intern(&name);
         let path: Arc<str> = Arc::from(path);
+        self.path_index
+            .insert(Arc::clone(&path), NodeId(self.nodes.len()));
+        self.push_node(parent, &name, path, kind, size_self, true)
+    }
+
+    /// Appends an entry to a scan's new store, whose rollups are kept current during insertion.
+    /// The scanner records changes separately from the store's dirty flags.
+    pub fn append_scanned_node(
+        &mut self,
+        parent: Option<NodeId>,
+        name: &str,
+        path: Arc<str>,
+        kind: NodeKind,
+        size_self: u64,
+    ) -> Option<NodeId> {
+        let id = NodeId(self.nodes.len());
+        let Entry::Vacant(entry) = self.path_index.entry(Arc::clone(&path)) else {
+            return None;
+        };
+        entry.insert(id);
+        Some(self.push_node(parent, name, path, kind, size_self, false))
+    }
+
+    fn push_node(
+        &mut self,
+        parent: Option<NodeId>,
+        name: &str,
+        path: Arc<str>,
+        kind: NodeKind,
+        size_self: u64,
+        dirty: bool,
+    ) -> NodeId {
+        let id = NodeId(self.nodes.len());
+        let name_id = self.intern(name);
         let node = Node {
             id,
             parent,
             name_id,
-            path: path.clone(),
+            path,
             kind,
             size_self,
             size_subtree: size_self,
             file_count: u64::from(matches!(kind, NodeKind::File)),
             dir_count: u64::from(matches!(kind, NodeKind::Dir)),
-            dirty: true,
+            dirty,
         };
         self.nodes.push(node);
-        self.path_index.insert(path, id);
         if let Some(pid) = parent {
             self.children.entry(pid).or_default().push(id);
-            self.propagate_addition(pid, kind, size_self);
-            self.mark_dirty(pid);
+            self.propagate_addition(pid, kind, size_self, dirty);
             self.update_top_dirs_for_ancestors(pid);
         }
-        if matches!(kind, NodeKind::File) {
-            self.update_top_file_cache(id);
-        } else {
-            self.update_top_dir_cache(id);
+        match kind {
+            NodeKind::File => self.insert_top_file(id),
+            NodeKind::Dir => self.insert_top_dir(id),
         }
         id
     }
@@ -431,7 +480,7 @@ impl NodeStore {
             .collect()
     }
 
-    fn propagate_addition(&mut self, parent: NodeId, kind: NodeKind, size_self: u64) {
+    fn propagate_addition(&mut self, parent: NodeId, kind: NodeKind, size_self: u64, dirty: bool) {
         let file_delta = u64::from(matches!(kind, NodeKind::File));
         let dir_delta = u64::from(matches!(kind, NodeKind::Dir));
         let mut current = Some(parent);
@@ -443,6 +492,7 @@ impl NodeStore {
             node.size_subtree += size_self;
             node.file_count += file_delta;
             node.dir_count += dir_delta;
+            node.dirty |= dirty;
             current = node.parent;
         }
     }
@@ -532,6 +582,47 @@ mod tests {
     }
 
     #[test]
+    fn tied_directory_growth_keeps_the_cached_cutoff() {
+        let mut store = NodeStore::default();
+        let root = store.add_node(None, "root".into(), "/root".into(), NodeKind::Dir, 0);
+        for index in 0..TOP_CACHE_SIZE - 3 {
+            store.add_node(
+                Some(root),
+                format!("large-{index}"),
+                format!("/root/large-{index}"),
+                NodeKind::Dir,
+                100,
+            );
+        }
+        let a = store.add_node(Some(root), "a".into(), "/root/a".into(), NodeKind::Dir, 0);
+        let b = store.add_node(Some(root), "b".into(), "/root/b".into(), NodeKind::Dir, 0);
+        let c = store.add_node(Some(b), "c".into(), "/root/b/c".into(), NodeKind::Dir, 0);
+        store.add_node(Some(a), "d".into(), "/root/a/d".into(), NodeKind::Dir, 0);
+        let e = store.add_node(Some(c), "e".into(), "/root/b/c/e".into(), NodeKind::Dir, 0);
+        store.add_node(
+            Some(a),
+            "a.bin".into(),
+            "/root/a/a.bin".into(),
+            NodeKind::File,
+            9,
+        );
+        store.add_node(
+            Some(e),
+            "e.bin".into(),
+            "/root/b/c/e/e.bin".into(),
+            NodeKind::File,
+            1,
+        );
+
+        let largest = store.largest_dirs(TOP_CACHE_SIZE);
+        assert_eq!(largest.len(), TOP_CACHE_SIZE);
+        assert_eq!(largest.last().map(|node| node.id), Some(b));
+        assert_eq!(store.nodes[b.0].size_subtree, 1);
+        assert_eq!(store.nodes[c.0].size_subtree, 1);
+        assert_eq!(store.nodes[e.0].size_subtree, 1);
+    }
+
+    #[test]
     fn mark_dirty_propagates_to_ancestors() {
         let mut s = NodeStore::default();
         let root = s.add_node(None, "root".into(), "/root".into(), NodeKind::Dir, 0);
@@ -595,6 +686,7 @@ mod tests {
             NodeKind::Dir,
             0,
         );
+        s.clear_dirty();
 
         s.add_node(
             Some(child),
@@ -608,6 +700,8 @@ mod tests {
         assert_eq!(s.nodes[root.0].size_subtree, 6);
         assert_eq!(s.nodes[child.0].file_count, 1);
         assert_eq!(s.nodes[root.0].file_count, 1);
+        assert!(s.nodes[child.0].dirty);
+        assert!(s.nodes[root.0].dirty);
     }
 
     #[test]
