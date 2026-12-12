@@ -1,15 +1,21 @@
 mod advanced_pages;
+mod cleaning_results;
 mod cleanup;
 mod controller;
 mod dashboard;
 mod duplicates_pages;
+mod history;
 mod i18n;
+mod memory_followup;
+mod quick_cache;
+mod ranked;
 mod result_pages;
 mod settings_pages;
 mod theme;
 #[allow(dead_code)]
 mod ui_shell;
 mod view_models;
+mod volume_monitor;
 
 use dirotter_actions::{
     build_deletion_plan_with_origin, ActionFailureKind, ExecutionMode, ExecutionReport,
@@ -42,8 +48,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use cleanup::{CleanupAnalysis, CleanupCandidate, CleanupCategory};
 use controller::{
     start_delete_finalize_session, start_delete_session, start_duplicate_scan_session,
-    start_memory_release_session, start_result_store_load_session, take_finished_delete,
-    take_finished_delete_finalize, take_finished_duplicate_scan, take_finished_memory_release,
+    start_memory_release_session, start_result_store_load_session, take_duplicate_updates,
+    take_finished_delete, take_finished_delete_finalize, take_finished_memory_release,
     take_finished_result_store_load, DeleteFinalizeInput, DeleteFinalizeSession, DeleteSession,
     DuplicateScanSession, MemoryReleaseSession, QueuedDeleteRequest, ResultStoreLoadSession,
 };
@@ -61,7 +67,7 @@ const MEMORY_STATUS_REFRESH_MS: u64 = 2_000;
 const IDLE_MEMORY_RELEASE_SECS: u64 = 45;
 const AUTO_MEMORY_RELEASE_COOLDOWN_SECS: u64 = 120;
 const HIGH_MEMORY_LOAD_PERCENT: u32 = 85;
-const NAV_WIDTH: f32 = 224.0;
+const NAV_WIDTH: f32 = 194.0;
 const INSPECTOR_WIDTH: f32 = 320.0;
 const TOOLBAR_HEIGHT: f32 = 56.0;
 const STATUSBAR_HEIGHT: f32 = 26.0;
@@ -69,10 +75,9 @@ const CONTROL_RADIUS: u8 = 0;
 const CARD_PADDING: f32 = 24.0;
 const CARD_STROKE_WIDTH: f32 = 1.0;
 const CONTROL_HEIGHT: f32 = 42.0;
-const NAV_ITEM_HEIGHT: f32 = 56.0;
+const NAV_ITEM_HEIGHT: f32 = 44.0;
 const STATUS_BADGE_HEIGHT: f32 = 32.0;
 const PAGE_MAX_WIDTH: f32 = 1360.0;
-const DUPLICATES_PAGE_MAX_WIDTH: f32 = 1480.0;
 const DASHBOARD_PAGE_MAX_WIDTH: f32 = 1280.0;
 const SETTINGS_PAGE_MAX_WIDTH: f32 = 1040.0;
 const PAGE_SIDE_GUTTER: f32 = 64.0;
@@ -82,6 +87,7 @@ const DUPLICATE_AUTO_SELECT_MIN_AGE_DAYS: u64 = 30;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Dashboard,
+    Cleanup,
     CurrentScan,
     Duplicates,
     Errors,
@@ -136,6 +142,9 @@ struct SelectionState {
     selected_node: Option<NodeId>,
     selected_path: Option<String>,
     source: Option<SelectionSource>,
+    ranked: Option<(NodeKind, u64)>,
+    folder: Option<ranked::FolderContents>,
+    scroll_to_rankings: bool,
 }
 
 #[derive(Default)]
@@ -164,6 +173,7 @@ enum BoostAction {
 }
 
 struct ScanSession {
+    mode: ScanMode,
     cancel: Arc<AtomicBool>,
     relay: Arc<Mutex<ScanRelayState>>,
 }
@@ -195,6 +205,7 @@ struct FinishedPayload {
 }
 
 struct ScanFinalizePayload {
+    growth: Growth,
     summary: ScanSummary,
     store: Option<NodeStore>,
     errors: Vec<ScanErrorRecord>,
@@ -238,17 +249,40 @@ struct CleanupDeleteRequest {
 }
 
 #[derive(Default)]
+enum Growth {
+    #[default]
+    Hidden,
+    Baseline,
+    Compared(Vec<(Arc<str>, u64, u64)>),
+    Error(String),
+}
+
+#[derive(Default)]
 struct CleanupPanelState {
+    growth: Growth,
+    quick: quick_cache::QuickCache,
+    receipt: Option<controller::CleanupReceipt>,
     analysis: Option<CleanupAnalysis>,
     detail_category: Option<CleanupCategory>,
     selected_paths: HashSet<Arc<str>>,
     pending_delete: Option<CleanupDeleteRequest>,
 }
 
-#[derive(Clone)]
 struct DuplicateGroupSelection {
-    keep_path: Arc<str>,
-    enabled: bool,
+    keep: usize,
+    delete: Vec<bool>,
+}
+
+impl DuplicateGroupSelection {
+    fn keep_copy(&mut self, index: usize) {
+        self.delete.swap(self.keep, index);
+        self.keep = index;
+    }
+
+    fn select_others(&mut self, enabled: bool) {
+        self.delete.fill(enabled);
+        self.delete[self.keep] = false;
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -259,8 +293,8 @@ enum DuplicateSort {
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum DuplicateReviewMode {
-    #[default]
     Quick,
+    #[default]
     Full,
 }
 
@@ -275,13 +309,13 @@ struct DuplicateDeleteRequest {
 #[derive(Default)]
 struct DuplicatePanelState {
     groups: Vec<dirotter_dup::DuplicateGroup>,
+    rows: Vec<(usize, Option<usize>)>,
     visible_groups: usize,
     expanded_group_ids: HashSet<u64>,
     selections: HashMap<u64, DuplicateGroupSelection>,
     pending_delete: Option<DuplicateDeleteRequest>,
     sort: Option<DuplicateSort>,
     show_large_only: bool,
-    follow_recommended_selection: bool,
     total_duplicate_files: usize,
     total_reclaimable_bytes: u64,
     selected_groups_cache: usize,
@@ -290,14 +324,54 @@ struct DuplicatePanelState {
     selection_totals_dirty: bool,
     review_mode: DuplicateReviewMode,
     review_completed: bool,
+    stopped: bool,
+    collapse_new_groups: bool,
 }
 
-#[derive(Default)]
-struct DuplicatePrepState {
-    by_size: HashMap<u64, Vec<Arc<str>>>,
-    scanned_files: usize,
-    candidate_groups: usize,
-    candidate_files: usize,
+const LARGE_DUPLICATE: u64 = 256 * 1024 * 1024;
+
+impl DuplicatePanelState {
+    fn rebuild_rows(&mut self) {
+        self.rows.clear();
+        self.visible_groups = 0;
+        for index in 0..self.groups.len() {
+            self.append_rows(index);
+        }
+    }
+
+    fn append_rows(&mut self, index: usize) {
+        let group = &self.groups[index];
+        if self.show_large_only && group.size < LARGE_DUPLICATE {
+            return;
+        }
+        self.visible_groups += 1;
+        self.rows.push((index, None));
+        if self.expanded_group_ids.contains(&group.id) {
+            self.rows
+                .extend((0..group.files.len()).map(|file| (index, Some(file))));
+        }
+    }
+
+    fn can_delete_from(&self, group: &dirotter_dup::DuplicateGroup) -> bool {
+        group.safety.class != dirotter_dup::DuplicateSafetyClass::NeverAutoDelete
+            && (!self.show_large_only || group.size >= LARGE_DUPLICATE)
+            && self.selections[&group.id].keep < group.files.len()
+    }
+
+    fn selected_files<'a>(
+        &'a self,
+        group: &'a dirotter_dup::DuplicateGroup,
+    ) -> impl Iterator<Item = &'a dirotter_dup::DuplicateFileEntry> {
+        let selection = &self.selections[&group.id];
+        let allowed = self.can_delete_from(group);
+        group
+            .files
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, file)| {
+                (allowed && index != selection.keep && selection.delete[index]).then_some(file)
+            })
+    }
 }
 
 #[derive(Clone)]
@@ -353,6 +427,8 @@ pub struct DirOtterNativeApp {
     egui_ctx: egui::Context,
     page: Page,
     available_volumes: Vec<dirotter_platform::VolumeInfo>,
+    history: history::History,
+    volume_monitor: volume_monitor::VolumeMonitor,
     root_input: String,
     scan_result_source: Option<ScanResultSource>,
     status: AppStatus,
@@ -383,14 +459,13 @@ pub struct DirOtterNativeApp {
     last_coalesce_commit: Instant,
     cleanup: CleanupPanelState,
     duplicates: DuplicatePanelState,
-    duplicate_prep: DuplicatePrepState,
 
     execution_report: Option<ExecutionReport>,
     pending_delete_confirmation: Option<PendingDeleteConfirmation>,
     queued_delete: Option<QueuedDeleteRequest>,
     explorer_feedback: Option<(String, bool)>,
     maintenance_feedback: Option<(String, bool)>,
-    last_system_memory_release: Option<dirotter_platform::SystemMemoryReleaseReport>,
+    last_system_memory_release: Option<memory_followup::MemoryFollowup>,
     process_memory: Option<dirotter_platform::ProcessMemoryStats>,
     system_memory: Option<dirotter_platform::SystemMemoryStats>,
     last_memory_status_refresh: Option<Instant>,
@@ -450,6 +525,8 @@ impl DirOtterNativeApp {
             egui_ctx: cc.egui_ctx.clone(),
             page: Page::Dashboard,
             available_volumes,
+            history: Default::default(),
+            volume_monitor: Default::default(),
             root_input: initial_root,
             scan_result_source: None,
             status: AppStatus::Idle,
@@ -480,10 +557,8 @@ impl DirOtterNativeApp {
             cleanup: CleanupPanelState::default(),
             duplicates: DuplicatePanelState {
                 sort: Some(DuplicateSort::Waste),
-                follow_recommended_selection: true,
                 ..DuplicatePanelState::default()
             },
-            duplicate_prep: DuplicatePrepState::default(),
             execution_report: None,
             pending_delete_confirmation: None,
             queued_delete: None,
@@ -613,6 +688,15 @@ impl DirOtterNativeApp {
     }
 
     fn status_text(&self) -> &'static str {
+        if self.duplicate_scan_session.is_some() && !self.delete_active() {
+            return self.t("校验中", "Verifying");
+        }
+        if self.page == Page::Duplicates
+            && self.duplicates.stopped
+            && matches!(self.status, AppStatus::Completed)
+        {
+            return self.t("已停止", "Stopped");
+        }
         match self.status {
             AppStatus::Idle => self.t("空闲", "Idle"),
             AppStatus::Scanning => self.t("扫描中", "Scanning"),
@@ -709,16 +793,14 @@ impl DirOtterNativeApp {
         }
 
         let path = self.selection.selected_path.clone()?;
-        let metadata = fs::metadata(&path).ok();
-        let kind = if metadata.as_ref().is_some_and(|meta| meta.is_dir()) {
-            NodeKind::Dir
-        } else {
-            NodeKind::File
-        };
-        let size_bytes = metadata
-            .as_ref()
-            .map(|meta| if meta.is_file() { meta.len() } else { 0 })
-            .unwrap_or(0);
+        let (kind, size_bytes) =
+            self.selection
+                .ranked
+                .unwrap_or_else(|| match fs::metadata(&path) {
+                    Ok(meta) if meta.is_dir() => (NodeKind::Dir, 0),
+                    Ok(meta) => (NodeKind::File, meta.len()),
+                    Err(_) => (NodeKind::File, 0),
+                });
         let name = PathBuf::from(&path)
             .file_name()
             .and_then(|name| name.to_str())
@@ -837,25 +919,6 @@ impl DirOtterNativeApp {
                 "该组属于低风险重复文件，适合进入自动整理流程。",
                 "This group is low-risk duplicate content and fits the automatic cleanup flow.",
             ),
-        }
-    }
-
-    fn cleanup_category_color(&self, category: CleanupCategory) -> egui::Color32 {
-        match category {
-            CleanupCategory::Cache => river_teal(),
-            CleanupCategory::Downloads => egui::Color32::from_rgb(0x78, 0xB3, 0x5C),
-            CleanupCategory::Video => egui::Color32::from_rgb(0x4D, 0x9C, 0xD3),
-            CleanupCategory::Archive => egui::Color32::from_rgb(0xC8, 0x8F, 0x44),
-            CleanupCategory::Installer => egui::Color32::from_rgb(0xD7, 0x73, 0x58),
-            CleanupCategory::Image => egui::Color32::from_rgb(0xB2, 0x7A, 0xC7),
-            CleanupCategory::System => danger_red(),
-            CleanupCategory::Other => {
-                if self.theme_dark {
-                    egui::Color32::from_rgb(0x92, 0x9B, 0xA1)
-                } else {
-                    egui::Color32::from_rgb(0x66, 0x71, 0x75)
-                }
-            }
         }
     }
 
@@ -1007,7 +1070,6 @@ impl DirOtterNativeApp {
         self.duplicate_scan_session = None;
         self.duplicates = DuplicatePanelState {
             sort: Some(DuplicateSort::Waste),
-            follow_recommended_selection: true,
             selection_totals_dirty: true,
             review_mode,
             review_completed: false,
@@ -1019,101 +1081,26 @@ impl DirOtterNativeApp {
         let mut cfg = dirotter_dup::DupConfig::default();
         match self.duplicates.review_mode {
             DuplicateReviewMode::Quick => {
-                cfg.min_candidate_size = 1024 * 1024;
-                cfg.min_candidate_total_waste = 8 * 1024 * 1024;
+                cfg.min_candidate_size = 256 * 1024;
+                cfg.min_candidate_total_waste = 1;
                 cfg.quick_actionable_only = true;
             }
-            DuplicateReviewMode::Full => {}
+            DuplicateReviewMode::Full => {
+                cfg.min_candidate_size = 1;
+                cfg.min_candidate_total_waste = 1;
+            }
         }
         cfg
     }
 
     fn set_duplicate_review_mode(&mut self, mode: DuplicateReviewMode) {
-        if self.duplicates.review_mode == mode || self.duplicate_scan_session.is_some() {
+        if self.duplicates.review_mode == mode || self.delete_active() {
             return;
         }
         self.duplicates.review_mode = mode;
         self.reset_duplicate_review();
-        self.reset_duplicate_prep();
         self.start_duplicate_scan_if_needed();
         self.egui_ctx.request_repaint();
-    }
-
-    fn reset_duplicate_prep(&mut self) {
-        self.duplicate_prep = DuplicatePrepState::default();
-    }
-
-    fn absorb_duplicate_prep_batch(&mut self, batch: &[BatchEntry]) {
-        let cfg = self.duplicate_dup_config();
-        for item in batch {
-            if item.is_dir {
-                continue;
-            }
-
-            self.duplicate_prep.scanned_files = self.duplicate_prep.scanned_files.saturating_add(1);
-            if item.size < cfg.min_candidate_size
-                || (cfg.quick_actionable_only
-                    && !dirotter_dup::allow_quick_duplicate_candidate_path(item.path.as_ref()))
-            {
-                continue;
-            }
-
-            let bucket = self.duplicate_prep.by_size.entry(item.size).or_default();
-            let next_count = bucket.len() + 1;
-            let current_waste = item
-                .size
-                .saturating_mul(bucket.len().saturating_sub(1) as u64);
-            let next_waste = item
-                .size
-                .saturating_mul(next_count.saturating_sub(1) as u64);
-            if current_waste < cfg.min_candidate_total_waste
-                && next_waste >= cfg.min_candidate_total_waste
-            {
-                self.duplicate_prep.candidate_groups =
-                    self.duplicate_prep.candidate_groups.saturating_add(1);
-                self.duplicate_prep.candidate_files = self
-                    .duplicate_prep
-                    .candidate_files
-                    .saturating_add(next_count);
-            } else if next_waste >= cfg.min_candidate_total_waste {
-                self.duplicate_prep.candidate_files =
-                    self.duplicate_prep.candidate_files.saturating_add(1);
-            }
-            bucket.push(item.path.clone());
-        }
-    }
-
-    fn take_prebuilt_duplicate_candidates(
-        &mut self,
-    ) -> Option<Vec<dirotter_dup::DuplicateSizeCandidate>> {
-        if self.duplicate_prep.by_size.is_empty() {
-            return None;
-        }
-
-        let cfg = self.duplicate_dup_config();
-        let by_size = std::mem::take(&mut self.duplicate_prep.by_size);
-        let mut candidates: Vec<_> = by_size
-            .into_iter()
-            .filter_map(|(size, paths)| {
-                let total_waste = size.saturating_mul(paths.len().saturating_sub(1) as u64);
-                (paths.len() >= 2 && total_waste >= cfg.min_candidate_total_waste).then_some(
-                    dirotter_dup::DuplicateSizeCandidate {
-                        size,
-                        paths: paths.into_iter().map(|path| path.to_string()).collect(),
-                    },
-                )
-            })
-            .collect();
-        dirotter_dup::sort_size_candidates(&mut candidates);
-        Some(candidates)
-    }
-
-    fn duplicate_prep_snapshot(&self) -> (usize, usize, usize) {
-        (
-            self.duplicate_prep.scanned_files,
-            self.duplicate_prep.candidate_groups,
-            self.duplicate_prep.candidate_files,
-        )
     }
 
     fn duplicate_group_auto_select_enabled(&self, group: &dirotter_dup::DuplicateGroup) -> bool {
@@ -1148,41 +1135,70 @@ impl DirOtterNativeApp {
         {
             return;
         }
-        let Some(store) = self.store.as_ref().cloned() else {
+        let Some(store) = self.store.as_ref() else {
             return;
         };
         let cfg = self.duplicate_dup_config();
-        let prebuilt_candidates = self.take_prebuilt_duplicate_candidates();
         self.duplicate_scan_session = Some(start_duplicate_scan_session(
             self.egui_ctx.clone(),
             store,
-            prebuilt_candidates,
             cfg,
         ));
     }
 
     fn process_duplicate_scan_events(&mut self) {
-        if self.duplicate_scan_session.is_none() {
+        let Some(session) = self.duplicate_scan_session.as_ref() else {
+            return;
+        };
+        if self.delete_active() || self.duplicates.pending_delete.is_some() {
             return;
         }
-        let finished = {
-            let session = self
-                .duplicate_scan_session
-                .as_ref()
-                .expect("duplicate scan session");
-            take_finished_duplicate_scan(session)
-        };
-        if let Some(payload) = finished {
-            self.apply_duplicate_groups(payload.groups);
-            self.duplicate_scan_session = None;
+        if let Some(update) = take_duplicate_updates(session) {
+            self.append_verified_groups(update.groups);
+            if update.complete {
+                self.finish_review(false);
+            }
         }
     }
 
-    fn apply_duplicate_groups(&mut self, groups: Vec<dirotter_dup::DuplicateGroup>) {
-        self.duplicates.groups = groups;
+    fn finish_review(&mut self, stopped: bool) {
+        self.duplicate_scan_session = None;
+        self.duplicates.stopped = stopped;
         self.duplicates.review_completed = true;
-        self.sort_duplicate_groups();
-        self.duplicates.visible_groups = self.duplicates.groups.len().min(20);
+        self.refresh_duplicate_rows();
+    }
+
+    #[cfg(test)]
+    fn apply_duplicate_groups(&mut self, groups: Vec<dirotter_dup::DuplicateGroup>) {
+        self.append_verified_groups(groups);
+        self.finish_review(false);
+    }
+
+    fn append_verified_groups(&mut self, groups: Vec<dirotter_dup::DuplicateGroup>) {
+        let panel = &mut self.duplicates;
+        for group in groups {
+            panel.total_duplicate_files += group.files.len();
+            panel.total_reclaimable_bytes += group.total_waste;
+            panel.selections.insert(
+                group.id,
+                DuplicateGroupSelection {
+                    keep: group.recommended_keep_index,
+                    delete: vec![false; group.files.len()],
+                },
+            );
+            if !panel.collapse_new_groups {
+                panel.expanded_group_ids.insert(group.id);
+            }
+            panel.groups.push(group);
+            panel.append_rows(panel.groups.len() - 1);
+        }
+    }
+
+    fn refresh_duplicate_rows(&mut self) {
+        if self.duplicate_scan_session.is_none() {
+            self.sort_duplicate_groups();
+        }
+        self.duplicates.rebuild_rows();
         self.duplicates.pending_delete = None;
         self.duplicates.total_duplicate_files = self
             .duplicates
@@ -1197,9 +1213,52 @@ impl DirOtterNativeApp {
             .map(|group| group.total_waste)
             .sum();
         self.duplicates.selection_totals_dirty = true;
-        if self.duplicates.follow_recommended_selection || self.duplicates.selections.is_empty() {
-            self.reset_duplicate_selection_to_recommended();
-        }
+    }
+
+    // A successful duplicate action only removes files from already verified groups.
+    // Keep other groups, manual choices and the current mode without rereading the disk.
+    fn remove_verified_copies(&mut self, removed: &HashSet<&str>) {
+        let panel = &mut self.duplicates;
+        panel.groups.retain_mut(|group| {
+            if !group
+                .files
+                .iter()
+                .any(|file| removed.contains(file.path.as_str()))
+            {
+                return true;
+            };
+            let selection = panel.selections.get_mut(&group.id).unwrap();
+            let old_keep = selection.keep;
+            let mut next_keep = 0;
+            let mut choices = Vec::with_capacity(group.files.len());
+            for (i, file) in group.files.iter().enumerate() {
+                if removed.contains(file.path.as_str()) {
+                    continue;
+                }
+                if i == old_keep {
+                    next_keep = choices.len();
+                }
+                choices.push(selection.delete[i]);
+            }
+            if choices.len() < 2 {
+                panel.expanded_group_ids.remove(&group.id);
+                panel.selections.remove(&group.id);
+                return false;
+            }
+            selection.keep = next_keep;
+            selection.delete = choices;
+            selection.delete[next_keep] = false;
+            group
+                .files
+                .retain(|file| !removed.contains(file.path.as_str()));
+            *group = dirotter_dup::group_from_verified_files(
+                group.id,
+                group.size,
+                std::mem::take(&mut group.files),
+            );
+            true
+        });
+        self.refresh_duplicate_rows();
     }
 
     fn sort_duplicate_groups(&mut self) {
@@ -1220,116 +1279,20 @@ impl DirOtterNativeApp {
     }
 
     fn reset_duplicate_selection_to_recommended(&mut self) {
-        self.duplicates.follow_recommended_selection = true;
-        self.duplicates.selections = self
-            .duplicates
-            .groups
-            .iter()
-            .filter_map(|group| {
-                group
-                    .files
-                    .get(group.recommended_keep_index)
-                    .map(|recommended| {
-                        (
-                            group.id,
-                            DuplicateGroupSelection {
-                                keep_path: Arc::<str>::from(recommended.path.clone()),
-                                enabled: self.duplicate_group_auto_select_enabled(group),
-                            },
-                        )
-                    })
-            })
-            .collect();
-        self.duplicates.selection_totals_dirty = true;
-    }
-
-    fn clear_duplicate_selection(&mut self) {
-        self.duplicates.follow_recommended_selection = false;
-        let fallback: Vec<_> = self
-            .duplicates
-            .groups
-            .iter()
-            .filter_map(|group| {
-                group
-                    .files
-                    .get(group.recommended_keep_index)
-                    .map(|recommended| (group.id, Arc::<str>::from(recommended.path.clone())))
-            })
-            .collect();
-        for (group_id, keep_path) in fallback {
-            self.duplicates.selections.insert(
-                group_id,
-                DuplicateGroupSelection {
-                    keep_path,
-                    enabled: false,
-                },
-            );
+        for group in &self.duplicates.groups {
+            let enabled = (!self.duplicates.show_large_only || group.size >= LARGE_DUPLICATE)
+                && self.duplicate_group_auto_select_enabled(group);
+            let selection = self.duplicates.selections.get_mut(&group.id).unwrap();
+            selection.keep = group.recommended_keep_index;
+            selection.select_others(enabled);
         }
         self.duplicates.selection_totals_dirty = true;
     }
 
-    fn duplicate_group_selection(
-        &self,
-        group: &dirotter_dup::DuplicateGroup,
-    ) -> DuplicateGroupSelection {
-        self.duplicates
-            .selections
-            .get(&group.id)
-            .cloned()
-            .or_else(|| {
-                group
-                    .files
-                    .get(group.recommended_keep_index)
-                    .map(|recommended| DuplicateGroupSelection {
-                        keep_path: Arc::<str>::from(recommended.path.clone()),
-                        enabled: self.duplicate_group_auto_select_enabled(group),
-                    })
-            })
-            .unwrap_or_else(|| DuplicateGroupSelection {
-                keep_path: Arc::<str>::from(""),
-                enabled: false,
-            })
-    }
-
-    fn set_duplicate_group_enabled(&mut self, group_id: u64, enabled: bool) {
-        let Some(group) = self
-            .duplicates
-            .groups
-            .iter()
-            .find(|group| group.id == group_id)
-        else {
-            return;
-        };
-        self.duplicates.follow_recommended_selection = false;
-        let current = self.duplicate_group_selection(group);
-        self.duplicates.selections.insert(
-            group_id,
-            DuplicateGroupSelection {
-                keep_path: current.keep_path,
-                enabled,
-            },
-        );
-        self.duplicates.selection_totals_dirty = true;
-    }
-
-    fn set_duplicate_group_keep_path(&mut self, group_id: u64, keep_path: Arc<str>) {
-        let Some(group) = self
-            .duplicates
-            .groups
-            .iter()
-            .find(|group| group.id == group_id)
-        else {
-            return;
-        };
-        self.duplicates.follow_recommended_selection = false;
-        let current = self.duplicate_group_selection(group);
-        self.duplicates.selections.insert(
-            group_id,
-            DuplicateGroupSelection {
-                keep_path,
-                enabled: current.enabled,
-            },
-        );
+    fn clear_duplicate_selection(&mut self) {
+        for selection in self.duplicates.selections.values_mut() {
+            selection.delete.fill(false);
+        }
         self.duplicates.selection_totals_dirty = true;
     }
 
@@ -1338,15 +1301,7 @@ impl DirOtterNativeApp {
             let (groups, files, bytes) = self.duplicates.groups.iter().fold(
                 (0usize, 0usize, 0u64),
                 |(groups, files, bytes), group| {
-                    let selection = self.duplicate_group_selection(group);
-                    if !selection.enabled {
-                        return (groups, files, bytes);
-                    }
-                    let delete_count = group
-                        .files
-                        .iter()
-                        .filter(|file| file.path != selection.keep_path.as_ref())
-                        .count();
+                    let delete_count = self.duplicates.selected_files(group).count();
                     if delete_count == 0 {
                         return (groups, files, bytes);
                     }
@@ -1377,6 +1332,10 @@ impl DirOtterNativeApp {
                 }
             }
         }
+        Self::file_target(path, size)
+    }
+
+    fn file_target(path: &str, size: u64) -> SelectedTarget {
         let name = PathBuf::from(path)
             .file_name()
             .and_then(|name| name.to_str())
@@ -1397,15 +1356,8 @@ impl DirOtterNativeApp {
         let mut targets = Vec::new();
         let mut group_count = 0usize;
         for group in &self.duplicates.groups {
-            let selection = self.duplicate_group_selection(group);
-            if !selection.enabled {
-                continue;
-            }
             let mut any_selected = false;
-            for file in &group.files {
-                if file.path == selection.keep_path.as_ref() {
-                    continue;
-                }
+            for file in self.duplicates.selected_files(group) {
                 any_selected = true;
                 targets.push(self.duplicate_target_from_path(&file.path, file.size));
             }
@@ -1413,14 +1365,33 @@ impl DirOtterNativeApp {
                 group_count += 1;
             }
         }
-        if targets.is_empty() {
+        self.review_duplicate_targets(targets, group_count, self.t("删除选中", "Delete Selected"));
+    }
+
+    fn queue_duplicate_copy_review(&mut self, group_index: usize, copy: usize) {
+        let group = &self.duplicates.groups[group_index];
+        if !self.duplicates.can_delete_from(group)
+            || self.duplicates.selections[&group.id].keep == copy
+        {
+            return;
+        }
+        let file = &group.files[copy];
+        let target = self.duplicate_target_from_path(&file.path, file.size);
+        self.review_duplicate_targets(vec![target], 1, self.t("删除此副本", "Delete this copy"));
+    }
+
+    fn review_duplicate_targets(
+        &mut self,
+        targets: Vec<SelectedTarget>,
+        group_count: usize,
+        label: &str,
+    ) {
+        if targets.is_empty() || self.delete_active() || self.duplicates.pending_delete.is_some() {
             return;
         }
         let estimated_bytes = targets.iter().map(|target| target.size_bytes).sum();
         self.duplicates.pending_delete = Some(DuplicateDeleteRequest {
-            label: self
-                .t("本次将处理的项目", "Items In This Cleanup")
-                .to_string(),
+            label: label.to_owned(),
             targets,
             estimated_bytes,
             group_count,
@@ -1788,7 +1759,8 @@ impl DirOtterNativeApp {
         self.last_auto_memory_release_at = Some(Instant::now());
         match result {
             Ok(report) => {
-                self.last_system_memory_release = Some(report);
+                self.last_system_memory_release =
+                    Some(memory_followup::MemoryFollowup::new(report, Instant::now()));
                 self.set_maintenance_feedback(
                     format!(
                         "{}  {}",
@@ -1848,7 +1820,7 @@ impl DirOtterNativeApp {
     }
 
     fn execute_delete_request(&mut self, request: DeleteRequestScope, mode: ExecutionMode) {
-        let plan = build_deletion_plan_with_origin(
+        let mut plan = build_deletion_plan_with_origin(
             request
                 .targets
                 .iter()
@@ -1866,6 +1838,13 @@ impl DirOtterNativeApp {
                 .collect(),
             request.selection_origin,
         );
+        self.cleanup.quick = Default::default();
+        self.cleanup.receipt = None;
+        if request.selection_origin == SelectionOrigin::CacheCleanup {
+            for (file, target) in plan.files.iter_mut().zip(&request.targets) {
+                file.file_only = target.kind == NodeKind::File;
+            }
+        }
         self.pending_delete_confirmation = None;
         self.execution_report = None;
         self.explorer_feedback = None;
@@ -1901,8 +1880,15 @@ impl DirOtterNativeApp {
             return;
         };
 
+        self.volume_monitor = Default::default();
+        self.history
+            .record(&self.cache, &payload, session_snapshot.started_at.elapsed());
+        self.cleanup.receipt = payload.receipt;
         let report = payload.report;
         let cache_cleanup = payload.request.selection_origin == SelectionOrigin::CacheCleanup;
+        let show_failures = (cache_cleanup
+            || payload.request.selection_origin == SelectionOrigin::Duplicates)
+            && report.failed > 0;
         let mut succeeded_targets = Vec::new();
         for item in &report.items {
             if item.success
@@ -1936,7 +1922,16 @@ impl DirOtterNativeApp {
                 });
             }
         }
+        if cache_cleanup {
+            // Account-wide discovery can include caches outside the current scan.
+            let root = std::path::Path::new(self.result_root());
+            succeeded_targets.retain(|t| {
+                !root.as_os_str().is_empty()
+                    && std::path::Path::new(t.path.as_ref()).starts_with(root)
+            });
+        }
         if !succeeded_targets.is_empty() {
+            self.cleanup.growth = Growth::Hidden;
             self.result_store_load_session = None;
             if let Some(source) = self.scan_result_source.as_mut() {
                 source
@@ -1958,13 +1953,15 @@ impl DirOtterNativeApp {
             self.delete_finalize_session = Some(start_delete_finalize_session(
                 self.egui_ctx.clone(),
                 DeleteFinalizeInput {
+                    duplicate_cleanup: payload.request.selection_origin
+                        == SelectionOrigin::Duplicates,
                     started_at: session_snapshot.started_at,
                     label: session_snapshot.label,
                     target_count: session_snapshot.target_count,
                     mode: session_snapshot.mode,
                     succeeded_count: report.succeeded,
                     failed_count: report.failed,
-                    show_failures: cache_cleanup && report.failed > 0,
+                    show_failures,
                     report,
                     succeeded_targets,
                     summary: self.summary.clone(),
@@ -1980,10 +1977,12 @@ impl DirOtterNativeApp {
             ));
             self.egui_ctx.request_repaint();
             return;
+        } else if report.succeeded > 0 || report.items.iter().any(|i| i.removed_bytes > 0) {
+            self.status = AppStatus::DeleteExecuted;
         } else {
             self.status = AppStatus::DeleteFailed;
         }
-        self.set_execution_failure_details_open(cache_cleanup && report.failed > 0);
+        self.set_execution_failure_details_open(show_failures);
         self.execution_report = Some(report);
         self.delete_session = None;
         self.refresh_diagnostics();
@@ -2010,7 +2009,21 @@ impl DirOtterNativeApp {
         self.missing_result_store_root = None;
         self.summary = payload.summary;
         self.apply_cleanup_analysis(payload.cleanup_analysis);
-        self.reset_duplicate_review();
+        if payload.duplicate_cleanup
+            && (self.duplicates.review_completed || self.duplicate_scan_session.is_some())
+            && payload.report.failed == 0
+        {
+            let removed = payload
+                .report
+                .items
+                .iter()
+                .filter(|item| item.success)
+                .map(|item| item.path.as_str())
+                .collect();
+            self.remove_verified_copies(&removed);
+        } else {
+            self.reset_duplicate_review();
+        }
         self.selection = SelectionState::default();
         self.status = if payload.report.succeeded > 0
             || payload
@@ -2030,6 +2043,7 @@ impl DirOtterNativeApp {
     }
 
     fn select_path(&mut self, path: &str, source: SelectionSource) {
+        self.selection = SelectionState::default();
         self.selection.selected_path = Some(path.to_string());
         self.selection.source = Some(source);
         self.selection.selected_node = self
@@ -2042,6 +2056,7 @@ impl DirOtterNativeApp {
     }
 
     fn select_node(&mut self, node_id: NodeId, source: SelectionSource) {
+        self.selection = SelectionState::default();
         self.selection.selected_node = Some(node_id);
         self.selection.selected_path = self
             .store
@@ -2061,7 +2076,7 @@ impl DirOtterNativeApp {
     }
 
     fn current_volume_info(&self) -> Option<dirotter_platform::VolumeInfo> {
-        dirotter_platform::volume_info(self.result_root()).ok()
+        self.volume_monitor.current(self.result_root()).cloned()
     }
 
     fn volume_numbers(&self) -> Option<(u64, u64, u64)> {
@@ -2095,7 +2110,6 @@ impl DirOtterNativeApp {
         self.execution_report = None;
         self.cleanup = CleanupPanelState::default();
         self.reset_duplicate_review();
-        self.reset_duplicate_prep();
         self.refresh_diagnostics();
         self.scan_session = None;
         self.scan_finalize_session = None;
@@ -2125,10 +2139,10 @@ impl DirOtterNativeApp {
         self.summary = payload.summary;
         self.errors = payload.errors;
         self.set_result_rankings(payload.top_files, payload.top_dirs);
+        self.cleanup.growth = payload.growth;
         self.apply_cleanup_analysis(Some(payload.cleanup_analysis));
         if released_result_store {
             self.selection = SelectionState::default();
-            self.reset_duplicate_prep();
         }
         self.reset_duplicate_review();
         self.status = AppStatus::Completed;
@@ -2171,7 +2185,7 @@ impl DirOtterNativeApp {
             "system_snapshot": system_snapshot,
             "process_memory": self.process_memory,
             "system_memory": self.system_memory,
-            "last_system_memory_release": self.last_system_memory_release,
+            "last_system_memory_release": self.last_system_memory_release.as_ref().map(|release| release.report),
             "result_store_resident": self.store.is_some(),
             "metrics": metrics,
             "current_errors": self.errors.len(),
@@ -2187,7 +2201,13 @@ impl DirOtterNativeApp {
     fn refresh_memory_status(&mut self) {
         self.process_memory = dirotter_platform::process_memory_stats().ok();
         self.system_memory = dirotter_platform::system_memory_stats().ok();
-        self.last_memory_status_refresh = Some(Instant::now());
+        let now = Instant::now();
+        if let (Some(release), Some(memory)) =
+            (&mut self.last_system_memory_release, self.system_memory)
+        {
+            release.sample(now, memory.available_phys_bytes);
+        }
+        self.last_memory_status_refresh = Some(now);
     }
 
     fn maybe_refresh_memory_status(&mut self) {
@@ -2222,7 +2242,7 @@ impl DirOtterNativeApp {
             return None;
         }
         self.selection.selected_node = None;
-        self.reset_duplicate_prep();
+        self.selection.folder = None;
         self.store.take()
     }
 
@@ -2272,7 +2292,6 @@ impl DirOtterNativeApp {
         self.missing_result_store_root = None;
         self.selection = SelectionState::default();
         self.reset_duplicate_review();
-        self.reset_duplicate_prep();
         true
     }
 
@@ -2290,7 +2309,6 @@ impl DirOtterNativeApp {
                     self.refresh_cleanup_analysis();
                 }
                 self.reset_duplicate_review();
-                self.reset_duplicate_prep();
                 self.refresh_memory_status();
                 true
             }
@@ -2300,7 +2318,7 @@ impl DirOtterNativeApp {
 
     fn can_reload_result_store_from_cache(&self) -> bool {
         self.store.is_none()
-            && !self.duplicates.review_completed
+            && (!self.duplicates.review_completed || self.selection.ranked.is_some())
             && self
                 .scan_result_source
                 .as_ref()
@@ -2314,6 +2332,8 @@ impl DirOtterNativeApp {
         self.result_store_load_session.is_some()
             || self.duplicate_scan_session.is_some()
             || matches!(self.page, Page::Duplicates)
+            || (self.selection.ranked.is_some()
+                && matches!(self.page, Page::Dashboard | Page::CurrentScan))
     }
 
     fn result_store_load_active(&self) -> bool {
@@ -2321,6 +2341,9 @@ impl DirOtterNativeApp {
     }
 
     fn navigate_to(&mut self, page: Page) {
+        if matches!(page, Page::Dashboard | Page::CurrentScan) && self.selection.ranked.is_some() {
+            self.begin_result_store_load_if_needed();
+        }
         if page == Page::Duplicates && self.page != page {
             self.missing_result_store_root = None;
         }
@@ -2345,6 +2368,7 @@ impl DirOtterNativeApp {
             self.cache.session_root().to_path_buf(),
             source.root.clone(),
             source.deleted_targets.clone(),
+            self.selection.ranked.is_some(),
         ));
         self.egui_ctx.request_repaint();
     }
@@ -2358,9 +2382,27 @@ impl DirOtterNativeApp {
             return;
         };
 
+        let directory_only = session.directory_only;
         self.result_store_load_session = None;
         let keep_loaded_store = matches!(self.page, Page::Duplicates);
         if let Some(store) = payload.store {
+            // A single load can serve several successive clicks. Resolve the latest path
+            // against the post-deletion index without replacing the current review state.
+            if directory_only && self.selection.ranked.is_none() && !keep_loaded_store {
+                std::thread::spawn(move || drop(store));
+                return;
+            }
+            if directory_only || self.selection.ranked.is_some() {
+                self.selection.selected_node = self
+                    .selection
+                    .selected_path
+                    .as_deref()
+                    .and_then(|path| store.path_index.get(path).copied());
+                self.store = Some(store);
+                self.missing_result_store_root = None;
+                self.refresh_memory_status();
+                return;
+            }
             if keep_loaded_store {
                 self.store = Some(store);
             } else {
@@ -2374,7 +2416,6 @@ impl DirOtterNativeApp {
             self.set_result_rankings(payload.top_files, payload.top_dirs);
             self.apply_cleanup_analysis(payload.cleanup_analysis);
             self.reset_duplicate_review();
-            self.reset_duplicate_prep();
             self.refresh_memory_status();
             self.missing_result_store_root = None;
         } else {
@@ -2442,21 +2483,14 @@ impl DirOtterNativeApp {
             BoostAction::StartScan => self.start_scan(),
             BoostAction::QuickCacheCleanup => self.queue_cleanup_cache_delete(),
             BoostAction::ReviewSuggestions => {
-                let default_category = self
-                    .cleanup
-                    .analysis
-                    .as_ref()
-                    .and_then(|analysis| analysis.categories.first().map(|entry| entry.category));
+                let default_category =
+                    self.cleanup.analysis.as_ref().and_then(|analysis| {
+                        analysis.categories.first().map(|entry| entry.category)
+                    });
                 self.cleanup.detail_category = default_category;
+                self.navigate_to(Page::Cleanup);
             }
-            BoostAction::NoImmediateAction => self.set_maintenance_feedback(
-                self.t(
-                    "当前没有明确的一键提速动作，先从下方最大的文件夹和文件开始。",
-                    "There is no obvious one-tap boost action right now. Start from the largest folders and files below.",
-                )
-                .to_string(),
-                true,
-            ),
+            BoostAction::NoImmediateAction => self.focus_largest_items(),
         }
     }
 
@@ -2480,7 +2514,6 @@ impl DirOtterNativeApp {
         self.scan_last_event_at = None;
         self.status = AppStatus::Idle;
         self.reset_duplicate_review();
-        self.reset_duplicate_prep();
         let trimmed = dirotter_platform::trim_process_memory();
         self.refresh_diagnostics();
         let reclaimed = before_process
@@ -2574,12 +2607,12 @@ impl DirOtterNativeApp {
         self.live_top_dirs.clear();
         self.completed_top_files.clear();
         self.completed_top_dirs.clear();
+        self.selection = SelectionState::default();
         self.store = None;
         self.result_store_load_session = None;
         self.missing_result_store_root = None;
         self.cleanup = CleanupPanelState::default();
         self.reset_duplicate_review();
-        self.reset_duplicate_prep();
         self.queued_delete = None;
         self.pending_delete_confirmation = None;
         self.execution_report = None;
@@ -2633,7 +2666,11 @@ impl DirOtterNativeApp {
                 ctx.request_repaint();
             }
         });
-        self.scan_session = Some(ScanSession { cancel, relay });
+        self.scan_session = Some(ScanSession {
+            mode: self.scan_mode,
+            cancel,
+            relay,
+        });
         self.page = Page::CurrentScan;
     }
 
@@ -2679,7 +2716,6 @@ impl DirOtterNativeApp {
             }
 
             for batch in batches {
-                self.absorb_duplicate_prep_batch(&batch);
                 self.pending_batch_events.push_back(batch);
                 if self.pending_batch_events.len() > MAX_PENDING_BATCH_EVENTS {
                     let drop_n = self.pending_batch_events.len() - MAX_PENDING_BATCH_EVENTS;
@@ -2743,13 +2779,30 @@ impl DirOtterNativeApp {
             self.completed_top_files = self.live_top_files.clone();
             self.completed_top_dirs = self.live_top_dirs.clone();
             self.execution_report = None;
-            self.scan_session = None;
+            let mode = self.scan_session.take().expect("active scan").mode;
             let relay = Arc::new(Mutex::new(ScanFinalizeRelayState::default()));
             let relay_state = Arc::clone(&relay);
             let ctx = self.egui_ctx.clone();
             let cache = Arc::clone(&self.cache);
             let root = self.result_root().to_owned();
             std::thread::spawn(move || {
+                let scope = format!("{}|{}", mode.as_setting_value(), root);
+                let growth = match cache.folder_growth(&scope, &finished.store, &finished.errors) {
+                    Ok(None) => Growth::Baseline,
+                    Ok(Some(rows)) => Growth::Compared(
+                        rows.into_iter()
+                            .map(|(id, delta)| {
+                                let node = &finished.store.nodes[id.0];
+                                (
+                                    node.path.clone(),
+                                    node.size_self.max(node.size_subtree),
+                                    delta,
+                                )
+                            })
+                            .collect(),
+                    ),
+                    Err(e) => Growth::Error(e.to_string()),
+                };
                 let cleanup_analysis = Self::build_cleanup_analysis(&finished.store);
                 let (top_files, top_dirs) = Self::result_rankings(&finished.store);
                 let store = if cache.save_snapshot(&root, &finished.store).is_ok() {
@@ -2760,6 +2813,7 @@ impl DirOtterNativeApp {
                 };
                 let mut state = relay_state.lock().expect("scan finalize relay lock");
                 state.finished = Some(ScanFinalizePayload {
+                    growth,
                     summary: finished.summary,
                     store,
                     errors: finished.errors,
@@ -2864,15 +2918,57 @@ impl DirOtterNativeApp {
     }
 
     fn ui_dashboard(&mut self, ui: &mut egui::Ui) {
-        if self
-            .execution_report
-            .as_ref()
-            .is_some_and(|report| report.items.iter().any(|item| item.removed_bytes > 0))
-        {
-            if let Some((title, message, _)) = self.delete_feedback_message() {
-                tone_banner(ui, &title, &message);
-                ui.add_space(10.0);
+        self.ui_dashboard_header(ui);
+        if !self.scan_active() {
+            dashboard::render_scan_target_card(self, ui);
+        }
+        self.ui_cleanup_receipt(ui);
+        let mut selected = None;
+        match &self.cleanup.growth {
+            Growth::Hidden => {}
+            Growth::Baseline => {
+                ui.weak(self.t(
+                    "已记录目录大小，下次同模式扫描可对比增长。",
+                    "Folder sizes saved for comparison on the next scan in this mode.",
+                ));
             }
+            Growth::Error(e) => {
+                ui.label(format!("{} · {}", self.t("失败", "failed"), e));
+            }
+            Growth::Compared(rows) if rows.is_empty() => {}
+            Growth::Compared(rows) => {
+                surface_frame(ui).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.strong(self.t(
+                        "较上次扫描增长的目录",
+                        "Folders that grew since the last scan",
+                    ));
+                    for (path, size, delta) in rows {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .link(truncate_middle(path, 60))
+                                .on_hover_text(path.as_ref())
+                                .clicked()
+                            {
+                                selected = Some((path.clone(), *size));
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.colored_label(
+                                        warning_amber(),
+                                        format!("+{}", format_bytes(*delta)),
+                                    );
+                                    ui.label(format_bytes(*size));
+                                },
+                            );
+                        });
+                    }
+                });
+            }
+        }
+        if let Some((path, size)) = selected {
+            self.select_ranked_item(&path, NodeKind::Dir, size);
         }
         dashboard::ui_dashboard(self, ui);
     }
@@ -3339,199 +3435,254 @@ impl DirOtterNativeApp {
         }
     }
 
-    #[allow(dead_code)]
-    fn ui_cleanup_details_window(&mut self, ctx: &egui::Context) {
-        let Some(category) = self.cleanup.detail_category else {
+    fn ui_cleanup_center(&mut self, ui: &mut egui::Ui) {
+        self.ui_dashboard_header(ui);
+        self.ui_cleanup_receipt(ui);
+        let default = self.cleanup.analysis.as_ref().and_then(|a| {
+            a.categories
+                .iter()
+                .find(|c| c.category == CleanupCategory::Cache)
+                .or_else(|| a.categories.first())
+                .map(|c| c.category)
+        });
+        let Some(category) = self.cleanup.detail_category.or(default) else {
+            surface_frame(ui).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                if self.scan_active() {
+                    ui.spinner();
+                    if ui.link(self.t("实时扫描", "Live Scan")).clicked() {
+                        self.navigate_to(Page::CurrentScan);
+                    }
+                } else {
+                    ui.heading(self.t("还没有建议项", "No Suggestions Yet"));
+                    ui.label(self.t(
+                        "上方可直接检测缓存。要按类别检查文件，请先扫描磁盘或目录。",
+                        "Scan caches above, or scan a drive or folder to review files by category.",
+                    ));
+                }
+            });
             return;
         };
+        self.cleanup.detail_category = Some(category);
         let items = self.cleanup_items_for_category(category);
-        let view_model = self.cleanup_details_window_view_model(category, &items);
-        let mut keep_open = true;
+        let model = self.cleanup_details_window_view_model(category, &items);
         let mut actions = Vec::new();
-        let screen_size = ctx.input(|i| i.screen_rect().size());
-        egui::Window::new(self.t("清理建议详情", "Cleanup Details"))
-            .open(&mut keep_open)
-            .collapsible(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .default_size(egui::vec2(780.0, 560.0))
-            .max_size(egui::vec2(
-                (screen_size.x - 48.0).max(760.0),
-                (screen_size.y - 48.0).max(520.0),
-            ))
-            .show(ctx, |ui| {
-                ui.set_min_size(egui::vec2(720.0, 480.0));
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(&view_model.review_message)
-                            .text_style(egui::TextStyle::Small)
-                            .color(ui.visuals().weak_text_color()),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(&view_model.close_label).clicked() {
-                            actions.push(CleanupDetailsAction::Close);
-                        }
-                    });
-                });
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    for tab in &view_model.category_tabs {
-                        if sized_selectable(ui, 150.0, tab.selected, &tab.label).clicked() {
-                            actions.push(CleanupDetailsAction::SelectCategory(tab.category));
-                        }
-                    }
-                });
-                ui.add_space(10.0);
-                tone_banner(ui, &view_model.banner_title, &view_model.banner_message);
-                ui.add_space(10.0);
-                ui.horizontal_wrapped(|ui| {
-                    compact_stat_chip(
-                        ui,
-                        self.t("已选项目", "Selected"),
-                        &view_model.selected_count_value,
-                    );
-                    compact_stat_chip(
-                        ui,
-                        self.t("预计释放", "Estimated Reclaim"),
-                        &view_model.selected_bytes_value,
-                    );
-                    if ui
-                        .add_enabled_ui(view_model.select_safe_enabled, |ui| {
-                            sized_button(ui, 124.0, &view_model.select_safe_label)
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        actions.push(CleanupDetailsAction::SelectAllSafe);
-                    }
-                    if ui
-                        .add_enabled_ui(view_model.clear_selected_enabled, |ui| {
-                            sized_button(ui, 118.0, &view_model.clear_selected_label)
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        actions.push(CleanupDetailsAction::ClearSelected);
-                    }
-                    if ui
-                        .add_enabled_ui(view_model.open_selected_enabled, |ui| {
-                            sized_button(ui, 124.0, &view_model.open_selected_label)
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        actions.push(CleanupDetailsAction::OpenSelectedLocation);
-                    }
-                    if ui
-                        .add_enabled_ui(view_model.header_primary_enabled, |ui| {
-                            sized_button(ui, 176.0, &view_model.header_primary_label)
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        actions.push(CleanupDetailsAction::TriggerPrimary);
-                    }
-                    if ui
-                        .add_enabled_ui(view_model.permanent_enabled, |ui| {
-                            let button =
-                                egui::Button::new(&view_model.permanent_label).fill(danger_red());
-                            ui.add_sized([156.0, CONTROL_HEIGHT], button)
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        actions.push(CleanupDetailsAction::TriggerPermanent);
-                    }
-                });
-                ui.add_space(10.0);
-
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    for item in &view_model.items {
-                        surface_panel(ui, |ui| {
-                            let size_width = 104.0;
-                            let path_width = (ui.available_width() - size_width - 42.0).max(220.0);
-                            ui.horizontal(|ui| {
-                                let mut checked = item.checked;
-                                if ui
-                                    .add_enabled_ui(item.enabled, |ui| {
-                                        ui.checkbox(&mut checked, "")
-                                    })
-                                    .inner
-                                    .changed()
-                                {
-                                    actions.push(CleanupDetailsAction::ToggleTarget {
-                                        path: item.target.path.clone(),
-                                        checked,
-                                    });
-                                }
-                                if ui
-                                    .add_sized(
-                                        [path_width, 22.0],
-                                        egui::SelectableLabel::new(item.selected, &item.path_value),
+        let height = (ui.available_height() - 78.).max(180.);
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), height),
+            egui::Layout::left_to_right(egui::Align::Min),
+            |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(224., height),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(224.);
+                        ui.set_min_height(height);
+                        egui::ScrollArea::vertical()
+                            .id_source("categories")
+                            .max_height(height)
+                            .show(ui, |ui| {
+                                ui.strong(self.t("清理建议", "Cleanup Suggestions"));
+                                ui.small(truncate_middle(self.result_root(), 26))
+                                    .on_hover_text(self.result_root());
+                                ui.separator();
+                                for tab in &model.category_tabs {
+                                    if sized_selectable(
+                                        ui,
+                                        ui.available_width(),
+                                        tab.selected,
+                                        &tab.label,
                                     )
                                     .clicked()
-                                {
-                                    actions.push(CleanupDetailsAction::FocusTarget(
-                                        item.target.clone(),
-                                    ));
+                                    {
+                                        actions.push(CleanupDetailsAction::SelectCategory(
+                                            tab.category,
+                                        ));
+                                    }
                                 }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.add_sized(
-                                            [size_width, 20.0],
-                                            egui::Label::new(
-                                                egui::RichText::new(&item.size_value).strong(),
-                                            ),
-                                        );
-                                    },
-                                );
                             });
-                            ui.horizontal_wrapped(|ui| {
-                                ui.colored_label(self.cleanup_risk_color(item.risk), "●");
-                                ui.label(item.risk_label);
-                                ui.label("·");
-                                ui.label(item.category_label);
-                                if let Some(unused_days) = item.unused_days_label.as_ref() {
-                                    ui.label("·");
-                                    ui.label(unused_days);
-                                }
-                                ui.label("·");
-                                ui.label(&item.score_label);
-                            });
-                            ui.label(
-                                egui::RichText::new(item.reason_text)
-                                    .text_style(egui::TextStyle::Small)
-                                    .color(ui.visuals().weak_text_color()),
+                    },
+                );
+                ui.separator();
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), height),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.set_height(height);
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(&model.banner_title).size(19.).strong());
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add_enabled(
+                                            model.open_selected_enabled,
+                                            egui::Button::new(&model.open_selected_label),
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.push(CleanupDetailsAction::OpenSelectedLocation);
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            model.clear_selected_enabled
+                                                && model.header_primary_enabled,
+                                            egui::Button::new(&model.clear_selected_label),
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.push(CleanupDetailsAction::ClearSelected);
+                                    }
+                                    if model.select_safe_enabled
+                                        && ui.button(&model.select_safe_label).clicked()
+                                    {
+                                        actions.push(CleanupDetailsAction::SelectAllSafe);
+                                    }
+                                },
                             );
                         });
-                    }
-                });
-
-                ui.add_space(10.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled_ui(view_model.footer_primary_enabled, |ui| {
-                            sized_primary_button(ui, 220.0, &view_model.footer_primary_label)
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        actions.push(CleanupDetailsAction::TriggerPrimary);
-                    }
-                    if ui.button(&view_model.close_label).clicked() {
-                        actions.push(CleanupDetailsAction::Close);
-                    }
-                });
+                        ui.small(&model.banner_message);
+                        ui.separator();
+                        egui::ScrollArea::vertical()
+                            .id_source(("cleanup_items", category))
+                            .max_height(ui.available_height().max(80.))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 5.;
+                                for item in &model.items {
+                                    let fill = if item.selected {
+                                        ui.visuals().widgets.inactive.bg_fill
+                                    } else {
+                                        ui.visuals().faint_bg_color
+                                    };
+                                    surface_frame(ui)
+                                        .fill(fill)
+                                        .inner_margin(egui::Margin::symmetric(14., 10.))
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(ui.available_width());
+                                            ui.horizontal(|ui| {
+                                                let mut checked = item.checked;
+                                                ui.spacing_mut().icon_width = 18.;
+                                                let inactive =
+                                                    &mut ui.visuals_mut().widgets.inactive;
+                                                inactive.bg_stroke =
+                                                    egui::Stroke::new(1., egui::Color32::GRAY);
+                                                if checked {
+                                                    inactive.bg_fill = river_teal();
+                                                    inactive.fg_stroke.color = egui::Color32::WHITE;
+                                                }
+                                                if ui
+                                                    .add_enabled_ui(item.enabled, |ui| {
+                                                        ui.checkbox(&mut checked, "")
+                                                    })
+                                                    .inner
+                                                    .changed()
+                                                {
+                                                    actions.push(
+                                                        CleanupDetailsAction::ToggleTarget {
+                                                            path: item.target.path.clone(),
+                                                            checked,
+                                                        },
+                                                    );
+                                                }
+                                                if ui
+                                                    .add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(truncate_middle(
+                                                                &item.target.name,
+                                                                54,
+                                                            ))
+                                                            .size(16.)
+                                                            .strong(),
+                                                        )
+                                                        .truncate()
+                                                        .sense(egui::Sense::click()),
+                                                    )
+                                                    .on_hover_text(item.target.path.as_ref())
+                                                    .clicked()
+                                                {
+                                                    actions.push(
+                                                        CleanupDetailsAction::FocusTarget(
+                                                            item.target.clone(),
+                                                        ),
+                                                    );
+                                                }
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.strong(&item.size_value);
+                                                    },
+                                                );
+                                            });
+                                            ui.horizontal(|ui| {
+                                                ui.colored_label(
+                                                    self.cleanup_risk_color(item.risk),
+                                                    item.risk_label,
+                                                )
+                                                .on_hover_text(item.reason_text);
+                                                if item.category_label != model.banner_title {
+                                                    ui.label(item.category_label);
+                                                }
+                                                if ui
+                                                    .add(
+                                                        egui::Label::new(item.path_value.as_str())
+                                                            .truncate()
+                                                            .sense(egui::Sense::click()),
+                                                    )
+                                                    .on_hover_text(item.target.path.as_ref())
+                                                    .clicked()
+                                                {
+                                                    actions.push(
+                                                        CleanupDetailsAction::FocusTarget(
+                                                            item.target.clone(),
+                                                        ),
+                                                    );
+                                                }
+                                            });
+                                        });
+                                }
+                            });
+                    },
+                );
+            },
+        );
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(self.t("已选项目", "Selected"));
+            ui.strong(&model.selected_count_value);
+            ui.separator();
+            ui.label(self.t("预计释放", "Estimated Reclaim"));
+            ui.label(
+                egui::RichText::new(&model.selected_bytes_value)
+                    .strong()
+                    .size(20.),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled_ui(model.header_primary_enabled, |ui| {
+                        sized_primary_button(ui, 218., &model.header_primary_label)
+                    })
+                    .inner
+                    .clicked()
+                {
+                    actions.push(CleanupDetailsAction::TriggerPrimary);
+                }
+                if ui
+                    .add_enabled_ui(model.permanent_enabled, |ui| {
+                        sized_button(ui, 175., &model.permanent_label)
+                    })
+                    .inner
+                    .clicked()
+                {
+                    actions.push(CleanupDetailsAction::TriggerPermanent);
+                }
             });
-
+        });
         for action in actions {
-            if matches!(action, CleanupDetailsAction::Close) {
-                keep_open = false;
-            }
             self.handle_cleanup_details_action(category, action);
-        }
-        if !keep_open {
-            self.cleanup.detail_category = None;
         }
     }
 
@@ -3596,7 +3747,7 @@ impl DirOtterNativeApp {
     ) {
         match action {
             CleanupDeleteConfirmAction::Confirm => {
-                self.cleanup.detail_category = None;
+                self.cleanup.quick.open = false;
                 self.queue_delete_request(
                     DeleteRequestScope {
                         label: request.label,
@@ -3636,148 +3787,121 @@ impl DirOtterNativeApp {
         };
         let view_model = self.cleanup_delete_confirmation_view_model(&request);
 
-        let mut keep_open = true;
-        let mut actions = Vec::new();
-        let screen_size = ctx.input(|i| i.screen_rect().size());
+        let mut action = None;
+        let screen = ctx.screen_rect().size();
         egui::Window::new(&request.label)
+            .id(egui::Id::new("cleanup_confirmation"))
+            .order(egui::Order::Foreground)
             .collapsible(false)
-            .resizable(true)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .default_size(egui::vec2(760.0, 560.0))
-            .max_size(egui::vec2(
-                (screen_size.x - 48.0).max(720.0),
-                (screen_size.y - 48.0).max(520.0),
-            ))
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.set_min_size(egui::vec2(680.0, 460.0));
+                ui.set_width((screen.x - 100.).clamp(320., 960.));
+                ui.spacing_mut().item_spacing.y = 8.;
                 ui.label(egui::RichText::new(view_model.intro).strong());
-                ui.add_space(10.0);
-                stat_row(
-                    ui,
-                    self.t("任务", "Task"),
-                    &view_model.task_value,
-                    view_model.task_hint,
-                );
-                stat_row(
-                    ui,
-                    self.t("项目数", "Items"),
-                    &view_model.item_count_value,
-                    view_model.item_count_hint,
-                );
-                stat_row(
-                    ui,
-                    self.t("预计释放", "Estimated Reclaim"),
-                    &view_model.estimated_reclaim_value,
-                    view_model.estimated_reclaim_hint,
-                );
-                ui.add_space(10.0);
-                ui.label(
-                    egui::RichText::new(&view_model.preview_title)
-                        .text_style(egui::TextStyle::Name("title".into())),
-                );
-                ui.label(
-                    egui::RichText::new(&view_model.preview_hint)
-                        .text_style(egui::TextStyle::Small)
-                        .color(ui.visuals().weak_text_color()),
-                );
-                ui.add_space(8.0);
-                let list_height = (ui.available_height() - 68.0).max(160.0);
+                ui.label(view_model.estimated_reclaim_hint);
+                ui.horizontal(|ui| {
+                    ui.strong(&view_model.preview_title)
+                        .on_hover_text(&view_model.preview_hint);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(&view_model.estimated_reclaim_value)
+                                .size(22.)
+                                .strong(),
+                        );
+                        ui.label(self.t("预计释放", "Estimated Reclaim"));
+                        ui.separator();
+                        ui.strong(&view_model.item_count_value);
+                        ui.label(self.t("项目数", "Items"))
+                            .on_hover_text(view_model.item_count_hint);
+                    });
+                });
+                ui.separator();
                 egui::ScrollArea::vertical()
-                    .max_height(list_height)
-                    .auto_shrink([false, false])
+                    .id_source("confirmed_paths")
+                    .max_height((screen.y - 355.).clamp(125., 475.))
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.;
                         for item in &view_model.preview_items {
-                            surface_panel(ui, |ui| {
-                                ui.label(
-                                    egui::RichText::new(&item.size_value)
-                                        .text_style(egui::TextStyle::Button)
-                                        .color(river_teal()),
-                                );
-                                ui.add_space(4.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(&item.path_value).monospace(),
-                                    )
-                                    .wrap(),
-                                );
-                            });
-                            ui.add_space(8.0);
+                            surface_frame(ui)
+                                .inner_margin(egui::Margin::symmetric(14., 10.))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal_top(|ui| {
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(92., 18.),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.set_min_width(92.);
+                                                ui.strong(&item.size_value);
+                                            },
+                                        );
+                                        ui.add(egui::Label::new(&item.path_value).wrap());
+                                    });
+                                });
                         }
                     });
-                ui.add_space(12.0);
+                ui.separator();
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add_enabled_ui(!self.delete_active(), |ui| {
-                            sized_primary_button(ui, 150.0, view_model.confirm_label)
+                            if request.mode == ExecutionMode::Permanent {
+                                sized_danger_button(ui, 200., view_model.confirm_label)
+                            } else {
+                                sized_primary_button(ui, 200., view_model.confirm_label)
+                            }
                         })
                         .inner
                         .clicked()
                     {
-                        actions.push(CleanupDeleteConfirmAction::Confirm);
+                        action = Some(CleanupDeleteConfirmAction::Confirm);
                     }
-                    if ui.button(self.t("取消", "Cancel")).clicked() {
-                        actions.push(CleanupDeleteConfirmAction::Close);
+                    if sized_button(ui, 104., self.t("取消", "Cancel")).clicked()
+                        || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                    {
+                        action = Some(CleanupDeleteConfirmAction::Close);
                     }
                 });
             });
-
-        for action in actions {
-            if matches!(
-                action,
-                CleanupDeleteConfirmAction::Close | CleanupDeleteConfirmAction::Confirm
-            ) {
-                keep_open = false;
-            }
-            self.handle_cleanup_delete_confirm_action(request.clone(), action);
-        }
-        if !keep_open {
+        if let Some(action) = action {
             self.cleanup.pending_delete = None;
+            self.handle_cleanup_delete_confirm_action(request, action);
         }
     }
 
     #[allow(dead_code)]
     fn ui_duplicate_delete_confirm_dialog(&mut self, ctx: &egui::Context) {
-        let Some(request) = self.duplicates.pending_delete.clone() else {
+        let Some(request) = self.duplicates.pending_delete.as_ref() else {
             return;
         };
 
         let mut keep_open = true;
         let mut actions = Vec::new();
-        egui::Window::new(self.t("一键清理确认", "Confirm Cleanup"))
+        egui::Window::new(&request.label)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                ui.set_min_width(460.0);
-                ui.label(
-                    egui::RichText::new(self.t(
-                        "建议：日常清理优先移到回收站。只有在你非常确定时才使用永久删除。",
-                        "Recommendation: prefer recycle-bin deletion for routine cleanup. Use permanent delete only when you are certain.",
-                    ))
-                    .strong(),
-                );
-                ui.add_space(10.0);
-                stat_row(
-                    ui,
-                    self.t("项目数", "Items"),
-                    &format_count(request.targets.len() as u64),
-                    "",
-                );
-                stat_row(
-                    ui,
-                    self.t("任务", "Task"),
-                    &format_count(request.group_count as u64),
-                    "",
-                );
-                stat_row(
-                    ui,
-                    self.t("预计释放", "Estimated Reclaim"),
-                    &format_bytes(request.estimated_bytes),
-                    self.t(
-                        "建议：日常清理优先移到回收站。只有在你非常确定时才使用永久删除。",
-                        "Recommendation: prefer recycle-bin deletion for routine cleanup. Use permanent delete only when you are certain.",
-                    ),
-                );
+                ui.set_width((ctx.screen_rect().width() - 100.0).clamp(320.0, 720.0));
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(format!("{}  {}    ·    {}  {}    ·    {}  {}",
+                        self.t("重复组数","Duplicate Groups"), request.group_count,
+                        self.t("项目数", "Items"),request.targets.len(),
+                        self.t("预计释放", "Estimated Reclaim"),format_bytes(request.estimated_bytes)));
+                });
+                ui.separator();
+                egui::ScrollArea::vertical().max_height(ctx.screen_rect().height()*0.45)
+                    .auto_shrink([false,true])
+                    .show(ui, |ui| {
+                        for target in &request.targets {
+                            ui.horizontal_top(|ui| {
+                                ui.strong(format_bytes(target.size_bytes));
+                                ui.add(egui::Label::new(target.path.as_ref()).wrap());
+                            });
+                        }
+                    });
+                ui.separator();
                 ui.add_space(8.0);
                 ui.label(
                     egui::RichText::new(self.t(
@@ -3788,7 +3912,7 @@ impl DirOtterNativeApp {
                     .color(ui.visuals().weak_text_color()),
                 );
                 ui.add_space(12.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.allocate_ui_with_layout(egui::vec2(ui.available_width(),CONTROL_HEIGHT),egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let permanent =
                         egui::Button::new(self.t("永久删除", "Delete Permanently")).fill(danger_red());
                     if ui.add_enabled(!self.delete_active(), permanent).clicked() {
@@ -3882,6 +4006,9 @@ impl DirOtterNativeApp {
                     );
                 });
                 ui.add_space(10.0);
+                if self.ui_retry_cache_files(ui) {
+                    requested_close = true;
+                }
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -4041,7 +4168,6 @@ impl DirOtterNativeApp {
         if let Some(session) = self.delete_session.as_ref() {
             let snapshot = session.snapshot();
             let phase = snapshot.started_at.elapsed().as_secs_f32();
-            let pulse = ((phase.sin() + 1.0) * 0.5 * 0.7 + 0.15).clamp(0.08, 0.92);
 
             tone_banner(
                 ui,
@@ -4074,14 +4200,11 @@ impl DirOtterNativeApp {
                 ),
             );
             ui.add_space(6.0);
-            ui.add(
-                egui::ProgressBar::new(pulse)
-                    .desired_width(ui.available_width().max(220.0))
-                    .text(self.t(
-                        "系统正在处理删除请求",
-                        "System is processing the delete request",
-                    )),
-            );
+            if snapshot.files.processed > 0 {
+                ui.label(self.file_progress_text(snapshot.files));
+            } else {
+                ui.spinner();
+            }
             if let Some(current_path) = snapshot.current_path.as_ref() {
                 ui.add_space(6.0);
                 ui.add(
@@ -4104,7 +4227,6 @@ impl DirOtterNativeApp {
             return;
         };
         let phase = snapshot.started_at.elapsed().as_secs_f32();
-        let pulse = ((phase.sin() + 1.0) * 0.5 * 0.7 + 0.15).clamp(0.08, 0.92);
         tone_banner(
             ui,
             self.t("正在同步删除结果", "Synchronizing Cleanup Results"),
@@ -4124,14 +4246,7 @@ impl DirOtterNativeApp {
             ),
         );
         ui.add_space(6.0);
-        ui.add(
-            egui::ProgressBar::new(pulse)
-                .desired_width(ui.available_width().max(220.0))
-                .text(self.t(
-                    "系统正在同步删除后的结果",
-                    "System is synchronizing post-delete results",
-                )),
-        );
+        ui.spinner();
     }
 }
 
@@ -4149,6 +4264,9 @@ impl eframe::App for DirOtterNativeApp {
         self.process_result_store_load_events();
         self.process_memory_release_events();
         self.process_queued_delete();
+        let root = self.result_root().to_owned();
+        self.volume_monitor
+            .refresh(ctx, &root, &mut self.available_volumes);
         self.maybe_refresh_memory_status();
         self.maybe_auto_release_memory();
         if !self.advanced_tools_enabled && matches!(self.page, Page::Errors | Page::Diagnostics) {
@@ -4160,12 +4278,10 @@ impl eframe::App for DirOtterNativeApp {
             "DirOtter {}",
             self.status_text()
         )));
-        if self.scan_active()
-            || delete_active
-            || self.system_memory_release_active()
-            || self.duplicate_scan_session.is_some()
-        {
+        if self.scan_active() || delete_active || self.system_memory_release_active() {
             ctx.request_repaint_after(Duration::from_millis(50));
+        } else if self.duplicate_scan_session.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(120));
         } else {
             ctx.request_repaint_after(Duration::from_millis(MEMORY_STATUS_REFRESH_MS));
         }
@@ -4189,12 +4305,14 @@ impl eframe::App for DirOtterNativeApp {
             .frame(panel_frame(ctx))
             .show(ctx, |ui| ui_shell::ui_nav(self, ui));
 
-        egui::SidePanel::right("inspector")
-            .exact_width(INSPECTOR_WIDTH)
-            .resizable(true)
-            .show_separator_line(false)
-            .frame(panel_frame(ctx))
-            .show(ctx, |ui| ui_shell::ui_inspector(self, ui));
+        if !matches!(self.page, Page::Cleanup | Page::Settings | Page::Duplicates) {
+            egui::SidePanel::right("inspector")
+                .exact_width(INSPECTOR_WIDTH)
+                .resizable(true)
+                .show_separator_line(false)
+                .frame(panel_frame(ctx))
+                .show(ctx, |ui| ui_shell::ui_inspector(self, ui));
+        }
 
         egui::CentralPanel::default()
             .frame(
@@ -4214,16 +4332,13 @@ impl eframe::App for DirOtterNativeApp {
                             self.ui_dashboard(ui)
                         })
                     }
+                    Page::Cleanup => self.ui_cleanup_center(ui),
                     Page::CurrentScan => {
                         with_scrollable_page_width(ui, PAGE_MAX_WIDTH + 40.0, |ui| {
                             self.ui_current_scan(ui)
                         })
                     }
-                    Page::Duplicates => {
-                        with_page_width_fill_height(ui, DUPLICATES_PAGE_MAX_WIDTH, |ui| {
-                            self.ui_duplicates(ui)
-                        })
-                    }
+                    Page::Duplicates => self.ui_duplicates(ui),
                     Page::Errors => with_page_width_fill_height(ui, PAGE_MAX_WIDTH + 20.0, |ui| {
                         self.ui_errors(ui)
                     }),
@@ -4240,11 +4355,25 @@ impl eframe::App for DirOtterNativeApp {
                 }
             });
 
-        if self.cleanup.pending_delete.is_none() {
-            self.ui_cleanup_details_window(ctx);
+        if self.cleanup.pending_delete.is_some() || self.cleanup.quick.open || self.history.open {
+            let screen = ctx.screen_rect();
+            egui::Area::new(egui::Id::new("review_backdrop"))
+                .order(egui::Order::Middle)
+                .fixed_pos(screen.min)
+                .show(ctx, |ui| {
+                    ui.allocate_rect(screen, egui::Sense::click_and_drag());
+                    ui.painter()
+                        .rect_filled(screen, 0., egui::Color32::from_black_alpha(145));
+                });
+        }
+        if self.cleanup.pending_delete.is_some() {
+            self.ui_cleanup_delete_confirm_dialog(ctx);
+        } else if self.history.open {
+            self.ui_history_window(ctx);
+        } else if self.cleanup.quick.open {
+            self.ui_quick_cache_window(ctx);
         }
         self.ui_execution_failure_details_dialog(ctx);
-        self.ui_cleanup_delete_confirm_dialog(ctx);
         self.ui_duplicate_delete_confirm_dialog(ctx);
         self.ui_delete_confirm_dialog(ctx);
 
@@ -4629,6 +4758,7 @@ fn dashboard_split(
     let left_width = ((width - gap) / 2.0).floor();
     let right_width = (width - gap - left_width).max(min_column_width);
     ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.;
         ui.allocate_ui_with_layout(
             egui::vec2(left_width, 0.0),
             egui::Layout::top_down(egui::Align::Min),
@@ -4650,28 +4780,25 @@ fn dashboard_metric_tile(
     subtitle: &str,
     accent: egui::Color32,
 ) {
-    dashboard_panel(ui, |ui| {
-        let width = ui.available_width();
-        ui.set_min_width(width);
-        ui.set_max_width(width);
-        ui.colored_label(accent, egui::RichText::new(title).strong());
-        ui.add_space(10.0);
-        ui.label(egui::RichText::new(value).size(28.0).strong());
-        ui.add_space(8.0);
-        ui.label(
-            egui::RichText::new(subtitle)
-                .text_style(egui::TextStyle::Small)
-                .color(ui.visuals().weak_text_color()),
-        );
-    });
+    surface_frame(ui)
+        .inner_margin(egui::Margin::same(18.))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.colored_label(accent, egui::RichText::new(title).strong());
+            ui.label(egui::RichText::new(value).size(24.).strong())
+                .on_hover_text(subtitle);
+            ui.add(egui::Label::new(egui::RichText::new(subtitle).small()).truncate())
+                .on_hover_text(subtitle);
+        });
 }
 
 fn dashboard_metric_row(ui: &mut egui::Ui, cards: &[(&str, String, String, egui::Color32)]) {
-    let gap = 18.0;
+    let gap = 16.0;
     let width = ui.available_width();
     let card_width =
         ((width - gap * (cards.len().saturating_sub(1) as f32)) / cards.len() as f32).max(160.0);
     ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.;
         for (idx, card) in cards.iter().enumerate() {
             ui.allocate_ui_with_layout(
                 egui::vec2(card_width, 0.0),
@@ -4743,16 +4870,15 @@ fn settings_row(
 }
 
 fn metric_card(ui: &mut egui::Ui, title: &str, value: &str, subtitle: &str, accent: egui::Color32) {
-    surface_panel(ui, |ui| {
-        ui.colored_label(accent, egui::RichText::new(title).strong());
-        ui.add_space(4.0);
-        ui.label(egui::RichText::new(value).size(22.0).strong());
-        ui.label(
-            egui::RichText::new(subtitle)
-                .text_style(egui::TextStyle::Small)
-                .color(ui.visuals().weak_text_color()),
-        );
-    });
+    surface_frame(ui)
+        .inner_margin(egui::Margin::same(14.))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.colored_label(accent, egui::RichText::new(title).strong());
+            ui.label(egui::RichText::new(value).size(22.).strong());
+            ui.add(egui::Label::new(egui::RichText::new(subtitle).small()).truncate())
+                .on_hover_text(subtitle);
+        });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4762,11 +4888,11 @@ fn render_ranked_size_list(
     subtitle: &str,
     empty_body: &str,
     items: &[dirotter_scan::RankedPath],
-    total: u64,
-    selection: &mut SelectionState,
-    execution_report: &mut Option<ExecutionReport>,
+    app: &mut DirOtterNativeApp,
+    list_kind: NodeKind,
 ) {
     surface_panel(ui, |ui| {
+        ui.set_min_width(ui.available_width());
         ui.push_id(("ranked-panel", title), |ui| {
             ui.label(egui::RichText::new(title).text_style(egui::TextStyle::Name("title".into())));
             ui.label(
@@ -4776,12 +4902,32 @@ fn render_ranked_size_list(
             );
             ui.add_space(8.0);
 
+            let scoped = list_kind == NodeKind::File && app.selection.folder.is_some();
+            let offset = app
+                .selection
+                .folder
+                .as_ref()
+                .map_or(0, |folder| folder.offset);
+            let total = if scoped || (list_kind == NodeKind::File && app.selection.ranked.is_some())
+            {
+                app.render_folder_navigation(ui)
+            } else {
+                app.summary.bytes_observed
+            };
             if items.is_empty() {
-                empty_state_panel(ui, title, empty_body);
+                let body =
+                    if scoped || (list_kind == NodeKind::File && app.selection.ranked.is_some()) {
+                        app.folder_empty_message()
+                    } else {
+                        empty_body
+                    };
+                empty_state_panel(ui, title, body);
                 return;
             }
 
-            let denom = total.max(items.iter().map(|(_, size)| *size).max().unwrap_or(1));
+            let denom = total
+                .max(items.iter().map(|(_, size)| *size).max().unwrap_or(1))
+                .max(1);
             let visuals = ui.visuals().clone();
             let active_bg = if visuals.dark_mode {
                 egui::Color32::from_rgb(0x22, 0x2D, 0x33)
@@ -4797,7 +4943,25 @@ fn render_ranked_size_list(
             let border = border_color(&visuals);
 
             for (idx, (path, size)) in items.iter().enumerate() {
-                let selected = selection.selected_path.as_deref() == Some(path.as_ref());
+                let selected = app.selection_matches_path(path);
+                let kind = if scoped {
+                    app.store
+                        .as_ref()
+                        .and_then(|store| {
+                            store
+                                .path_index
+                                .get(path.as_ref())
+                                .map(|id| store.nodes[id.0].kind)
+                        })
+                        .unwrap_or(list_kind)
+                } else {
+                    list_kind
+                };
+                let label = if scoped {
+                    path.rsplit(['\\', '/']).next().unwrap_or(path)
+                } else {
+                    path.as_ref()
+                };
                 let bg = if selected {
                     visuals.selection.bg_fill
                 } else {
@@ -4811,18 +4975,28 @@ fn render_ranked_size_list(
                     .show(ui, |ui| {
                         ui.set_min_height(58.0);
                         ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{}. {}",
-                                    idx + 1,
-                                    truncate_middle(path.as_ref(), 54)
-                                ))
-                                .strong(),
+                            let w = (ui.available_width() - 98.).max(50.);
+                            let name = format!(
+                                "{}. {}{}",
+                                idx + 1 + if scoped { offset } else { 0 },
+                                if kind == NodeKind::Dir { "› " } else { "" },
+                                truncate_middle(label, (w / 8.) as usize)
+                            );
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(w, 20.),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.set_width(w);
+                                    ui.add(
+                                        egui::Label::new(egui::RichText::new(name).strong())
+                                            .truncate(),
+                                    );
+                                },
                             );
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    ui.label(egui::RichText::new(format_bytes(*size)).strong());
+                                    ui.strong(format_bytes(*size));
                                 },
                             );
                         });
@@ -4856,26 +5030,11 @@ fn render_ranked_size_list(
                     .on_hover_text(path.as_ref())
                     .clicked()
                 {
-                    selection.selected_path = Some(path.to_string());
-                    selection.source = Some(SelectionSource::Table);
-                    selection.selected_node = None;
-                    *execution_report = None;
+                    app.select_ranked_item(path, kind, *size);
                 }
                 ui.add_space(10.0);
             }
         });
-    });
-}
-
-fn compact_metric_block(ui: &mut egui::Ui, title: &str, value: &str, subtitle: &str) {
-    ui.vertical(|ui| {
-        ui.label(egui::RichText::new(title).strong());
-        ui.label(egui::RichText::new(value).size(16.0).strong());
-        ui.label(
-            egui::RichText::new(subtitle)
-                .text_style(egui::TextStyle::Small)
-                .color(ui.visuals().weak_text_color()),
-        );
     });
 }
 
@@ -5056,16 +5215,6 @@ pub fn tone_banner(ui: &mut egui::Ui, title: &str, body: &str) {
     });
 }
 
-fn path_within_scope(path: &str, scope_path: &str) -> bool {
-    if path == scope_path {
-        return true;
-    }
-    let Some(rest) = path.strip_prefix(scope_path) else {
-        return false;
-    };
-    rest.starts_with('\\') || rest.starts_with('/')
-}
-
 fn short_volume_label(volume: &dirotter_platform::VolumeInfo) -> String {
     #[cfg(target_os = "windows")]
     {
@@ -5194,6 +5343,8 @@ mod ui_tests {
             egui_ctx: egui::Context::default(),
             page: Page::Dashboard,
             available_volumes: Vec::new(),
+            history: Default::default(),
+            volume_monitor: Default::default(),
             root_input: "d:\\".into(),
             scan_result_source: None,
             status: AppStatus::Idle,
@@ -5226,7 +5377,6 @@ mod ui_tests {
                 sort: Some(DuplicateSort::Waste),
                 ..DuplicatePanelState::default()
             },
-            duplicate_prep: DuplicatePrepState::default(),
             execution_report: None,
             pending_delete_confirmation: None,
             queued_delete: None,
@@ -5278,19 +5428,214 @@ mod ui_tests {
     }
 
     #[test]
-    fn quick_duplicate_mode_keeps_actionable_thresholds_reasonable() {
+    fn full_review_includes_small_files_and_only_queues_checked_copies() {
+        use dirotter_dup::{
+            DuplicateFileEntry, DuplicateGroup, DuplicateLocation, DuplicateSafetyClass,
+            DuplicateSafetyDecision,
+        };
+        let mut app = make_test_app();
+        let cfg = app.duplicate_dup_config();
+        assert_eq!(
+            (cfg.min_candidate_size, cfg.min_candidate_total_waste),
+            (1, 1)
+        );
+        assert!(!cfg.quick_actionable_only);
+        let group = DuplicateGroup {
+            id: 42,
+            size: 3,
+            total_waste: 6,
+            recommended_keep_index: 0,
+            risk: RiskLevel::Medium,
+            files: ["a", "b", "c"]
+                .into_iter()
+                .map(|path| DuplicateFileEntry {
+                    path: path.to_owned(),
+                    size: 3,
+                    modified_unix_secs: None,
+                    location: DuplicateLocation::Other,
+                    hidden: false,
+                    system: false,
+                    keep_score: 0,
+                })
+                .collect(),
+            safety: DuplicateSafetyDecision {
+                class: DuplicateSafetyClass::ManualReview,
+                suggested_keep_allowed: true,
+                auto_select_allowed: false,
+                delete_allowed_by_default: false,
+                reason_tags: Vec::new(),
+            },
+        };
+        app.apply_duplicate_groups(vec![group]);
+        assert_eq!(app.duplicates.rows.len(), 4);
+        assert_eq!(app.duplicate_delete_totals(), (0, 0, 0));
+        let selection = app.duplicates.selections.get_mut(&42).unwrap();
+        selection.select_others(true);
+        selection.keep_copy(2);
+        selection.delete[1] = false;
+        app.duplicates.selection_totals_dirty = true;
+        assert_eq!(app.duplicate_delete_totals(), (1, 1, 3));
+        app.queue_duplicate_delete_review();
+        let request = app.duplicates.pending_delete.take().unwrap();
+        assert_eq!(request.targets.len(), 1);
+        assert_eq!(request.targets[0].path.as_ref(), "a");
+        app.queue_duplicate_copy_review(0, 2);
+        assert!(app.duplicates.pending_delete.is_none());
+        app.queue_duplicate_copy_review(0, 1);
+        let single = app.duplicates.pending_delete.take().unwrap();
+        assert_ne!(single.label, request.label);
+        assert_eq!(single.targets.len(), 1);
+        assert_eq!(single.targets[0].path.as_ref(), "b");
+        assert_eq!(app.duplicate_delete_totals(), (1, 1, 3));
+        app.duplicates.show_large_only = true;
+        app.duplicates.rebuild_rows();
+        assert!(app.duplicates.rows.is_empty());
+        app.queue_duplicate_delete_review();
+        assert!(app.duplicates.pending_delete.is_none());
+        app.duplicates.show_large_only = false;
+        app.duplicates.groups[0].safety.class = DuplicateSafetyClass::NeverAutoDelete;
+        app.queue_duplicate_copy_review(0, 1);
+        assert!(app.duplicates.pending_delete.is_none());
+        app.queue_duplicate_delete_review();
+        assert!(app.duplicates.pending_delete.is_none());
+    }
+
+    #[test]
+    fn streamed_review_keeps_manual_choices_and_can_stop_with_partial_results() {
+        use dirotter_dup::{group_from_verified_files, DuplicateFileEntry, DuplicateLocation};
+        let mut app = make_test_app();
+        let group = |id: u64| {
+            group_from_verified_files(
+                id,
+                id,
+                (0..2)
+                    .map(|copy| DuplicateFileEntry {
+                        path: format!("photo-{id}-{copy}.jpg"),
+                        size: id,
+                        modified_unix_secs: None,
+                        location: DuplicateLocation::Pictures,
+                        hidden: false,
+                        system: false,
+                        keep_score: 0,
+                    })
+                    .collect(),
+            )
+        };
+        let relay = Arc::new(Mutex::new(controller::DuplicateScanRelayState::default()));
+        app.duplicate_scan_session = Some(controller::DuplicateScanSession {
+            relay: relay.clone(),
+        });
+        relay.lock().unwrap().updates.groups.push(group(1));
+        app.process_duplicate_scan_events();
+        assert!(!app.duplicates.review_completed);
+        assert_eq!(app.duplicates.rows.len(), 3);
+        app.duplicates
+            .selections
+            .get_mut(&1)
+            .unwrap()
+            .select_others(true);
+        app.duplicates.selection_totals_dirty = true;
+        app.duplicates.collapse_new_groups = true;
+        relay.lock().unwrap().updates.groups.push(group(2));
+        app.process_duplicate_scan_events();
+        assert_eq!(app.duplicates.rows.len(), 4);
+        assert_eq!(app.duplicate_delete_totals(), (1, 1, 1));
+        app.status = AppStatus::Completed;
+        app.page = Page::Duplicates;
+        app.finish_review(true);
+        assert_eq!(app.status_text(), app.t("已停止", "Stopped"));
+        relay.lock().unwrap().updates.groups.push(group(3));
+        app.process_duplicate_scan_events();
+        assert_eq!(app.duplicates.groups.len(), 2);
+        assert_eq!(app.duplicates.total_reclaimable_bytes, 3);
+        assert_eq!(app.duplicate_delete_totals(), (1, 1, 1));
+        assert!(app.duplicates.stopped);
+        assert!(app.duplicate_scan_session.is_none());
+    }
+
+    #[test]
+    fn duplicate_delete_removes_only_confirmed_copies_without_restarting_review() {
+        let mut app = make_test_app();
+        let root = std::env::temp_dir().join(format!("duplicate-ui-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let mut store = NodeStore::default();
+        let paths: Vec<_> = (0..4)
+            .map(|i| root.join(format!("photo-{i}.jpg")))
+            .collect();
+        for path in &paths {
+            fs::write(path, b"same").unwrap();
+            store.add_node(
+                None,
+                path.file_name().unwrap().to_string_lossy().into_owned(),
+                path.display().to_string(),
+                NodeKind::File,
+                4,
+            );
+        }
+        app.root_input = root.display().to_string();
+        app.page = Page::Duplicates;
+        app.store = Some(store);
+        app.start_duplicate_scan_if_needed();
+        wait_for_test_task(|| {
+            app.process_duplicate_scan_events();
+            app.duplicates.review_completed
+        });
+        let id = app.duplicates.groups[0].id;
+        let selection = app.duplicates.selections.get_mut(&id).unwrap();
+        selection.keep_copy(3);
+        selection.delete[0] = true;
+        selection.delete[2] = true;
+        app.duplicates.selection_totals_dirty = true;
+        let confirm = |app: &mut DirOtterNativeApp| {
+            app.handle_duplicate_delete_confirm_action(DuplicateDeleteConfirmAction::Permanent);
+            app.duplicates.pending_delete = None;
+            app.process_queued_delete();
+            wait_for_test_task(|| {
+                app.process_delete_events();
+                app.process_delete_finalize_events();
+                !app.delete_active()
+            });
+            assert_eq!(app.execution_report.as_ref().unwrap().failed, 0);
+            assert!(app.duplicates.review_completed);
+            app.start_duplicate_scan_if_needed();
+            assert!(app.duplicate_scan_session.is_none());
+        };
+        app.queue_duplicate_copy_review(0, 1);
+        confirm(&mut app);
+        assert!(!paths[1].exists());
+        assert_eq!(app.duplicates.total_duplicate_files, 3);
+        assert_eq!(app.duplicate_delete_totals(), (1, 2, 8));
+        app.queue_duplicate_delete_review();
+        confirm(&mut app);
+        assert!(app.duplicates.groups.is_empty());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        assert_eq!(fs::read(&paths[3]).unwrap(), b"same");
+        fs::remove_file(&paths[3]).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn quick_review_includes_normal_folders_and_smaller_pairs() {
         let mut app = make_test_app();
         app.duplicates.review_mode = DuplicateReviewMode::Quick;
 
         let cfg = app.duplicate_dup_config();
 
-        assert_eq!(cfg.min_candidate_size, 1024 * 1024);
-        assert_eq!(cfg.min_candidate_total_waste, 8 * 1024 * 1024);
-        assert!(cfg.quick_actionable_only);
+        let files = [
+            (262144, Arc::from(r"D:\Photos\one.jpg")),
+            (262144, Arc::from(r"E:\Backup\two.jpg")),
+            (262143, Arc::from(r"D:\Photos\three.jpg")),
+            (262143, Arc::from(r"D:\Backup\four.jpg")),
+            (262144, Arc::from(r"D:\Windows\System32\five.dll")),
+        ];
+        let candidates = dirotter_dup::collect_review_candidates_from_files(files, cfg);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].size, 262144);
+        assert_eq!(candidates[0].paths.len(), 2);
     }
 
     #[test]
-    fn cleanup_rules_include_common_low_risk_cache_roots() {
+    fn cleanup_rules_keep_unverified_cache_roots_for_manual_review() {
         for path in [
             "c:\\Users\\Carter\\AppData\\Local\\Microsoft\\Windows\\INetCache",
             "c:\\Users\\Carter\\AppData\\Local\\Packages\\app\\LocalCache",
@@ -5303,7 +5648,7 @@ mod ui_tests {
             );
             assert_eq!(
                 cleanup::cleanup_risk_for_path(path, CleanupCategory::Cache),
-                RiskLevel::Low
+                RiskLevel::Medium
             );
         }
     }
@@ -5356,6 +5701,7 @@ mod ui_tests {
         let mut app = make_test_app();
         app.status = AppStatus::Scanning;
         app.scan_session = Some(ScanSession {
+            mode: app.scan_mode,
             cancel: Arc::new(AtomicBool::new(false)),
             relay: Arc::new(Mutex::new(ScanRelayState {
                 latest_progress: None,
@@ -5442,6 +5788,102 @@ mod ui_tests {
             app.process_scan_finalize_events();
             !app.scan_active()
         });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an isolated user profile with a known cache and unrelated files"]
+    fn compare_cache_discovery_with_scan() {
+        let root = std::env::var("DIROTTER_BENCH_PROFILE").unwrap();
+        for key in ["LOCALAPPDATA", "APPDATA", "USERPROFILE"] {
+            assert_eq!(std::env::var(key).unwrap(), root);
+        }
+        let mut app = make_test_app();
+        app.root_input = root;
+        let mut timings = [Vec::new(), Vec::new()];
+        for pass in 0..6 {
+            let mut matched = [0, 0];
+            for kind in [pass % 2, 1 - pass % 2] {
+                let start = Instant::now();
+                matched[kind] = if kind == 0 {
+                    quick_cache::detected_bytes()
+                } else {
+                    app.start_scan();
+                    finish_test_scan(&mut app);
+                    app.cleanup.analysis.as_ref().unwrap().quick_clean_bytes
+                };
+                timings[kind].push(start.elapsed());
+            }
+            assert!(matched[0] > 0);
+            assert_eq!(matched[0], matched[1]);
+            println!(
+                "files={} cache_bytes={}",
+                app.summary.scanned_files, matched[0]
+            );
+        }
+        println!("targeted={:?} general_quick={:?}", timings[0], timings[1]);
+    }
+
+    #[test]
+    fn quick_cache_clean_preserves_unrelated_scan_and_unchecked_folders() {
+        let mut app = make_test_app();
+        let root = app.cache.session_root().join("unrelated");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("personal"), b"private").unwrap();
+        app.root_input = root.display().to_string();
+        app.start_scan();
+        finish_test_scan(&mut app);
+        assert_eq!(app.summary.bytes_observed, 7);
+        let parent = std::env::temp_dir().join(format!("quick-selected-{}", std::process::id()));
+        fs::create_dir(&parent).unwrap();
+        let cache = parent.join("Cache");
+        let review = parent.join("build-cache-1");
+        for dir in [&cache, &review] {
+            fs::create_dir(dir).unwrap();
+            fs::write(dir.join("item"), b"data").unwrap();
+        }
+        let request = quick_cache::test_selection(cache.clone(), review.clone());
+        assert_eq!(request.targets.len(), 1);
+        assert_eq!(request.estimated_bytes, 4);
+        app.handle_cleanup_delete_confirm_action(request, CleanupDeleteConfirmAction::Confirm);
+        app.process_queued_delete();
+        wait_for_test_task(|| {
+            app.process_delete_events();
+            app.process_delete_finalize_events();
+            !app.delete_active()
+        });
+        assert!(cache.is_dir() && !cache.join("item").exists());
+        assert_eq!(fs::read(review.join("item")).unwrap(), b"data");
+        assert_eq!(app.summary.bytes_observed, 7);
+        assert_eq!(
+            app.cache.cleanup_history().unwrap()[0].deleted_bytes,
+            Some(4)
+        );
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn folder_growth_matches_same_scope_across_scans() {
+        let mut app = make_test_app();
+        let root = app.cache.session_root().join("growth");
+        let dir = root.join("changing");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a"), b"first").unwrap();
+        app.root_input = root.display().to_string();
+        app.start_scan();
+        finish_test_scan(&mut app);
+        assert!(matches!(app.cleanup.growth, Growth::Baseline));
+        fs::write(dir.join("b"), b"more").unwrap();
+        app.start_scan();
+        finish_test_scan(&mut app);
+        let Growth::Compared(rows) = &app.cleanup.growth else {
+            panic!("comparison missing")
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].1, rows[0].2), (9, 4));
+        app.start_scan();
+        finish_test_scan(&mut app);
+        assert!(matches!(&app.cleanup.growth,Growth::Compared(rows) if rows.is_empty()));
     }
 
     #[test]
@@ -5621,6 +6063,30 @@ mod ui_tests {
             "Only the contents of cache folders are removed. Files in use may remain. This bypasses the recycle bin.",
             "Available RAM",
             "DirOtter working set",
+            "Folder contents",
+            "No items in this folder.",
+            "Directory details unavailable. Scan again to refresh.",
+            "Top-level folders that grew since the last scan",
+            "Folder sizes saved for comparison on the next scan in this mode.",
+            "Cleanup history",
+            "Deleted cache file sizes",
+            "Elapsed since cleanup",
+            "Clear cleanup history",
+            "Developer caches may need to be downloaded or rebuilt before offline use.",
+            "View cache results",
+            "Scan again",
+            "Cleanup center",
+            "Scan results",
+            "Folders that grew since the last scan",
+            "System memory",
+            "Scan caches above, or scan a drive or folder to review files by category.",
+            "Scan current user caches",
+            "Ready to clean",
+            "Review manually",
+            "Free disk space",
+            "Files processed",
+            "Deleted file sizes",
+            "Retry failed files",
             "Clear results and trim DirOtter memory",
             "Trims DirOtter first. Under memory pressure, it also trims large background processes in this session. The system file cache is only trimmed on a Windows low-memory signal.",
             "Scan Strategy",
@@ -5781,6 +6247,7 @@ mod ui_tests {
     #[test]
     fn all_supported_languages_cover_view_models_failure_detail_keys() {
         assert_translations_cover_source(include_str!("view_models.rs"), "view-model");
+        assert_translations_cover_source(include_str!("ranked.rs"), "ranking");
     }
 
     #[test]
@@ -5880,6 +6347,125 @@ mod ui_tests {
     }
 
     #[test]
+    fn ranked_folder_reloads_direct_children_and_preserves_review_state() {
+        let mut app = make_test_app();
+        let mut store = NodeStore::default();
+        let root = store.add_node(
+            None,
+            "root".into(),
+            app.root_input.clone(),
+            NodeKind::Dir,
+            0,
+        );
+        let folder = store.add_node(
+            Some(root),
+            "folder".into(),
+            r"d:\folder".into(),
+            NodeKind::Dir,
+            0,
+        );
+        let subdir = store.add_node(
+            Some(folder),
+            "sub".into(),
+            r"d:\folder\sub".into(),
+            NodeKind::Dir,
+            0,
+        );
+        store.add_node(
+            Some(subdir),
+            "data".into(),
+            r"d:\folder\sub\data".into(),
+            NodeKind::File,
+            20,
+        );
+        store.add_node(
+            Some(folder),
+            "other".into(),
+            r"d:\folder\other".into(),
+            NodeKind::File,
+            10,
+        );
+        for i in 0..40 {
+            let name = format!("large-{i}");
+            store.add_node(
+                Some(root),
+                name.clone(),
+                format!(r"d:\{name}"),
+                NodeKind::File,
+                100,
+            );
+        }
+        store.rollup();
+        app.store = Some(store);
+        app.sync_summary_from_store();
+        app.sync_rankings_from_store();
+        assert!(app.release_result_store_to_snapshot());
+        app.apply_duplicate_groups(Vec::new());
+        app.cleanup.selected_paths.insert("keep-selection".into());
+        app.execute_recommended_boost();
+        assert!(app.selection.scroll_to_rankings);
+        assert!(app.result_store_load_active());
+        // Change the selection before the first load completes.
+        app.select_ranked_item(r"d:\folder", NodeKind::Dir, 30);
+        assert_eq!(app.selected_target().unwrap().size_bytes, 30);
+        assert!(app.contextual_ranked_files_panel(10).2.is_empty());
+        wait_for_test_task(|| {
+            app.process_result_store_load_events();
+            !app.result_store_load_active()
+        });
+        assert!(app.duplicates.review_completed);
+        assert!(app.cleanup.selected_paths.contains("keep-selection"));
+        assert_eq!(app.selected_target().unwrap().file_count, 2);
+        assert_eq!(
+            app.contextual_ranked_files_panel(10).2,
+            vec![
+                (r"d:\folder\sub".into(), 20),
+                (r"d:\folder\other".into(), 10)
+            ]
+        );
+        app.select_ranked_item(r"d:\folder\sub", NodeKind::Dir, 20);
+        assert_eq!(
+            app.contextual_ranked_files_panel(10).2,
+            vec![(r"d:\folder\sub\data".into(), 20)]
+        );
+        assert!(!app.result_store_load_active());
+        app.open_parent_folder();
+        assert_eq!(app.selected_target().unwrap().path.as_ref(), r"d:\folder");
+        assert_eq!(app.contextual_ranked_files_panel(10).2.len(), 2);
+        app.leave_ranked_folder();
+        assert!(app.store.is_none());
+        assert!(app.duplicates.review_completed);
+        assert_eq!(app.contextual_ranked_files_panel(10).2.len(), 10);
+    }
+
+    #[test]
+    fn ranked_folder_replays_deletions_and_never_substitutes_global_files() {
+        let mut app = make_test_app();
+        let fixture = app.cache.session_root().join("scan-root");
+        app.root_input = create_test_scan_root(fixture.clone());
+        let folder = fixture.join("folder");
+        fs::create_dir(&folder).unwrap();
+        let removed = folder.join("removed.bin");
+        fs::write(&removed, [0; 42]).unwrap();
+        app.start_scan();
+        finish_test_scan(&mut app);
+        let target = app.duplicate_target_from_path(removed.to_str().unwrap(), 42);
+        app.scan_result_source
+            .as_mut()
+            .unwrap()
+            .deleted_targets
+            .push(target);
+        app.select_ranked_item(folder.to_str().unwrap(), NodeKind::Dir, 42);
+        wait_for_test_task(|| {
+            app.process_result_store_load_events();
+            !app.result_store_load_active()
+        });
+        assert_eq!(app.selected_target().unwrap().size_bytes, 0);
+        assert!(app.contextual_ranked_files_panel(10).2.is_empty());
+        assert_eq!(app.folder_empty_message(), "No items in this folder.");
+    }
+
+    #[test]
     fn contextual_ranked_files_panel_uses_selected_directory_scope() {
         let mut store = NodeStore::default();
         let root = store.add_node(None, "d:\\".into(), "d:\\".into(), NodeKind::Dir, 0);
@@ -5913,10 +6499,12 @@ mod ui_tests {
         );
         store.rollup();
 
-        let app = DirOtterNativeApp {
+        let mut app = DirOtterNativeApp {
             egui_ctx: egui::Context::default(),
             page: Page::CurrentScan,
             available_volumes: Vec::new(),
+            history: Default::default(),
+            volume_monitor: Default::default(),
             root_input: "d:\\".into(),
             scan_result_source: None,
             status: AppStatus::Completed,
@@ -5949,7 +6537,6 @@ mod ui_tests {
                 sort: Some(DuplicateSort::Waste),
                 ..DuplicatePanelState::default()
             },
-            duplicate_prep: DuplicatePrepState::default(),
             execution_report: None,
             pending_delete_confirmation: None,
             queued_delete: None,
@@ -5972,6 +6559,7 @@ mod ui_tests {
                 selected_node: Some(sdk),
                 selected_path: Some("d:\\appdata\\local\\sdk".into()),
                 source: Some(SelectionSource::Table),
+                ..Default::default()
             },
             error_filter: ErrorFilter::All,
             missing_result_store_root: None,
@@ -6009,6 +6597,8 @@ mod ui_tests {
             egui_ctx: egui::Context::default(),
             page: Page::Errors,
             available_volumes: Vec::new(),
+            history: Default::default(),
+            volume_monitor: Default::default(),
             root_input: "c:\\".into(),
             scan_result_source: None,
             status: AppStatus::Completed,
@@ -6041,7 +6631,6 @@ mod ui_tests {
                 sort: Some(DuplicateSort::Waste),
                 ..DuplicatePanelState::default()
             },
-            duplicate_prep: DuplicatePrepState::default(),
             execution_report: None,
             pending_delete_confirmation: None,
             queued_delete: None,
@@ -6064,6 +6653,7 @@ mod ui_tests {
                 selected_node: Some(servicing),
                 selected_path: Some("c:\\Windows\\servicing".into()),
                 source: Some(SelectionSource::Table),
+                ..Default::default()
             },
             error_filter: ErrorFilter::All,
             missing_result_store_root: None,
@@ -6078,13 +6668,17 @@ mod ui_tests {
         assert_eq!(target.name.as_ref(), "S-1-5-18");
     }
 
+    #[cfg(windows)]
     #[test]
     fn inspector_fast_cleanup_only_appears_for_low_risk_cache_targets() {
         let app = make_test_app();
         let cache_target = SelectedTarget {
             node_id: None,
             name: Arc::from("Cache"),
-            path: Arc::from("c:\\users\\carter\\appdata\\local\\edge\\cache"),
+            path: Arc::from(format!(
+                r"{}\Microsoft\Edge\User Data\Default\Cache",
+                std::env::var("LOCALAPPDATA").unwrap()
+            )),
             size_bytes: 1024,
             kind: NodeKind::Dir,
             file_count: 0,
@@ -6128,6 +6722,8 @@ mod ui_tests {
             egui_ctx: egui::Context::default(),
             page: Page::Dashboard,
             available_volumes: Vec::new(),
+            history: Default::default(),
+            volume_monitor: Default::default(),
             root_input: "d:\\".into(),
             scan_result_source: None,
             status: AppStatus::Completed,
@@ -6160,7 +6756,6 @@ mod ui_tests {
                 sort: Some(DuplicateSort::Waste),
                 ..DuplicatePanelState::default()
             },
-            duplicate_prep: DuplicatePrepState::default(),
             execution_report: None,
             pending_delete_confirmation: None,
             queued_delete: None,
@@ -6351,7 +6946,7 @@ mod ui_tests {
                 (
                     r"C:\資料\cache2\sibling.mkv",
                     CleanupCategory::Video,
-                    RiskLevel::Low,
+                    RiskLevel::Medium,
                     4 * GIB
                 ),
                 (
@@ -6366,12 +6961,14 @@ mod ui_tests {
         assert_eq!(analysis.reclaimable_bytes, 11 * GIB);
     }
 
+    #[cfg(windows)]
     #[test]
     fn cleanup_details_use_only_current_checks_and_show_every_recommendation() {
         let mut app = make_test_app();
         let mut store = NodeStore::default();
+        let local = std::env::var("LOCALAPPDATA").unwrap();
         for i in 0..60 {
-            let path = format!(r"C:\Users\A\AppData\Local\app{i}\Cache");
+            let path = format!(r"{local}\Google\Chrome\User Data\Profile {i}\Cache");
             let dir = store.add_node(None, "Cache".into(), path.clone(), NodeKind::Dir, 0);
             store.add_node(
                 Some(dir),
@@ -6438,9 +7035,20 @@ mod ui_tests {
     #[cfg(windows)]
     #[test]
     fn cleanup_locked_cache_updates_scan_snapshot_and_retries_only_the_remainder() {
+        check_locked_cache(false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cleanup_retry_leaves_new_files_untouched() {
+        check_locked_cache(true);
+    }
+
+    #[cfg(windows)]
+    fn check_locked_cache(retry: bool) {
         use std::os::windows::fs::OpenOptionsExt;
         let mut app = make_test_app();
-        let root = std::env::temp_dir().join(format!("cleanup-ui-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("cleanup-ui-{retry}-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
         let cache = root.join("app").join("Temp");
         let other = root.join("other").join("Temp");
@@ -6467,6 +7075,16 @@ mod ui_tests {
         let category = CleanupCategory::Cache;
         app.select_all_safe_cleanup_items(category);
         assert_eq!(app.selected_cleanup_totals(category), (0, 0));
+        let confirm = |app: &mut DirOtterNativeApp| {
+            let request = app.cleanup.pending_delete.take().unwrap();
+            app.handle_cleanup_delete_confirm_action(request, CleanupDeleteConfirmAction::Confirm);
+            app.process_queued_delete();
+            wait_for_test_task(|| {
+                app.process_delete_events();
+                app.process_delete_finalize_events();
+                !app.delete_active()
+            });
+        };
         let clean = |app: &mut DirOtterNativeApp, action| {
             let item = app
                 .cleanup_items_for_category(category)
@@ -6478,14 +7096,7 @@ mod ui_tests {
                 CleanupDetailsAction::FocusTarget(item.target),
             );
             app.handle_cleanup_details_action(category, action);
-            let request = app.cleanup.pending_delete.take().unwrap();
-            app.handle_cleanup_delete_confirm_action(request, CleanupDeleteConfirmAction::Confirm);
-            app.process_queued_delete();
-            wait_for_test_task(|| {
-                app.process_delete_events();
-                app.process_delete_finalize_events();
-                !app.delete_active()
-            });
+            confirm(app);
         };
         clean(&mut app, CleanupDetailsAction::TriggerPrimary);
         assert!(!free.exists());
@@ -6513,8 +7124,28 @@ mod ui_tests {
             .unwrap()
             .path_index
             .contains_key(free.to_str().unwrap()));
+        let receipt = app.cleanup.receipt.as_ref().unwrap();
+        assert_eq!(receipt.files.processed, 2);
+        assert_eq!(receipt.files.failed, 1);
+        assert_eq!(receipt.files.bytes, MIN_CACHE_DIR_BYTES);
+        assert_eq!(receipt.estimated, 2 * MIN_CACHE_DIR_BYTES);
         drop(lock);
-        clean(&mut app, CleanupDetailsAction::TriggerPermanent);
+        if retry {
+            let fresh = cache.join("new.bin");
+            fs::write(&fresh, b"new").unwrap();
+            app.set_execution_failure_details_open(false);
+            app.queue_failed_cache_files();
+            let pending = app.cleanup.pending_delete.as_ref().unwrap();
+            assert_eq!(pending.mode, ExecutionMode::FastPurge);
+            assert_eq!(pending.targets.len(), 1);
+            assert_eq!(pending.targets[0].path.as_ref(), locked.to_str().unwrap());
+            assert!(locked.exists());
+            confirm(&mut app);
+            assert_eq!(fs::read(&fresh).unwrap(), b"new");
+            fs::remove_file(fresh).unwrap();
+        } else {
+            clean(&mut app, CleanupDetailsAction::TriggerPermanent);
+        }
         assert!(cache.is_dir() && !locked.exists() && keep.exists());
         assert!(app.delete_feedback_message().unwrap().1.contains("16.0 MB"));
         assert_eq!(app.summary.bytes_observed, MIN_CACHE_DIR_BYTES);
@@ -6598,6 +7229,7 @@ mod ui_tests {
             failed: 2,
             items: vec![
                 dirotter_actions::ExecutionResultItem {
+                    failed_files: Vec::new(),
                     removed_paths: Vec::new(),
                     removed_bytes: 0,
                     path: "d:\\cache\\ok.tmp".into(),
@@ -6610,6 +7242,7 @@ mod ui_tests {
                     path_kind: Some("file".into()),
                 },
                 dirotter_actions::ExecutionResultItem {
+                    failed_files: Vec::new(),
                     removed_paths: Vec::new(),
                     removed_bytes: 0,
                     path: "d:\\cache\\locked.tmp".into(),
@@ -6622,6 +7255,7 @@ mod ui_tests {
                     path_kind: Some("file".into()),
                 },
                 dirotter_actions::ExecutionResultItem {
+                    failed_files: Vec::new(),
                     removed_paths: Vec::new(),
                     removed_bytes: 0,
                     path: "d:\\cache\\protected.tmp".into(),
@@ -6729,6 +7363,7 @@ mod ui_tests {
         let items: Vec<_> = outcomes
             .into_iter()
             .map(|(target, success)| dirotter_actions::ExecutionResultItem {
+                failed_files: Vec::new(),
                 removed_paths: Vec::new(),
                 removed_bytes: 0,
                 path: target.path.to_string(),
@@ -6745,6 +7380,7 @@ mod ui_tests {
         let succeeded = items.iter().filter(|item| item.success).count();
         let mut state = controller::DeleteRelayState::new(&request, mode);
         state.finished = Some(controller::DeleteFinishedPayload {
+            receipt: None,
             request,
             report: ExecutionReport {
                 mode,
@@ -7084,6 +7720,7 @@ mod ui_tests {
             succeeded: 0,
             failed: 1,
             items: vec![dirotter_actions::ExecutionResultItem {
+                failed_files: Vec::new(),
                 removed_paths: Vec::new(),
                 removed_bytes: 0,
                 path: "d:\\very\\long\\path\\that\\should\\stay\\fully\\visible\\locked.tmp".into(),
@@ -7132,6 +7769,7 @@ mod ui_tests {
             succeeded: 0,
             failed: 1,
             items: vec![dirotter_actions::ExecutionResultItem {
+                failed_files: Vec::new(),
                 removed_paths: Vec::new(),
                 removed_bytes: 0,
                 path: "d:\\cache\\locked.tmp".into(),

@@ -1,5 +1,7 @@
 use crate::error::{map_io_error, PlatformError, PlatformErrorKind};
-use crate::volume::{list_volumes, volume_info};
+use crate::volume::volume_info;
+use std::fs;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -65,21 +67,153 @@ pub fn purge_staged_path(path: &str) -> Result<(), PlatformError> {
     })
 }
 
-pub fn purge_all_staging_roots() -> Result<(), PlatformError> {
-    for volume in list_volumes()? {
-        let staging_root = PathBuf::from(&volume.mount_point).join(STAGING_DIR_NAME);
-        if !staging_root.exists() {
-            continue;
-        }
+const OWNER: &str = "owner.v1";
+const PAYLOAD: &str = "pending";
 
-        if let Ok(entries) = std::fs::read_dir(&staging_root) {
-            for entry in entries.flatten() {
-                let staged = entry.path();
-                let _ = purge_staged_path(&staged.display().to_string());
+fn staging_home() -> io::Result<PathBuf> {
+    let home = if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("APPDATA"))
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME").or_else(|| {
+            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config").into_os_string())
+        })
+    };
+    let home = home
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or(io::ErrorKind::NotFound)?;
+    Ok(home.join("DirOtter").join(STAGING_DIR_NAME))
+}
+
+fn plain_path(path: &Path) -> io::Result<bool> {
+    let name = path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+    crate::is_reparse_point(name)
+        .map(|link| !link)
+        .map_err(|e| io::Error::other(e.message))
+}
+
+fn ownership(job: &Path) -> io::Result<String> {
+    let name = job.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+    let id = crate::stable_file_identity(name).map_err(|e| io::Error::other(e.message))?;
+    Ok(format!(
+        "DirOtter-cache-v1\n{name}\n{}:{}",
+        id.dev, id.inode
+    ))
+}
+
+/// Only this process's confirmed cache payload may be in flight in each job.
+/// The OS releases the marker lock on exit, including after a crash.
+pub struct CacheStage {
+    job: PathBuf,
+    _lease: fs::File,
+}
+
+impl CacheStage {
+    pub fn new() -> io::Result<Self> {
+        Self::create_in(&staging_home()?)
+    }
+
+    fn create_in(root: &Path) -> io::Result<Self> {
+        fs::create_dir_all(root)?;
+        for ancestor in root.ancestors() {
+            if !plain_path(ancestor)? {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
+        }
+        let job = root.join(unique_stage_name(Path::new("cache-v1")));
+        fs::create_dir(&job)?;
+        let mut lease = fs::File::create_new(job.join(OWNER))?;
+        // A simultaneous recovery can briefly inspect the new, empty marker.
+        lease.lock()?;
+        lease.write_all(ownership(&job)?.as_bytes())?;
+        lease.sync_all()?;
+        Ok(Self { job, _lease: lease })
+    }
+
+    pub fn slot(&self) -> PathBuf {
+        self.job.join(PAYLOAD)
+    }
+
+    pub fn finish(self) -> io::Result<()> {
+        // Retain the lease record for interrupted or failed payload deletion.
+        if self.slot().try_exists()? {
+            return Err(io::ErrorKind::DirectoryNotEmpty.into());
+        }
+        fs::remove_file(self.job.join(OWNER))?;
+        drop(self._lease);
+        fs::remove_dir(self.job)
+    }
+}
+
+fn recover_job(job: PathBuf) -> io::Result<()> {
+    if !job
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.ends_with("-cache-v1"))
+        || !job.is_dir()
+        || !plain_path(&job)?
+    {
+        return Ok(());
+    }
+    let marker = job.join(OWNER);
+    if !marker.is_file() || !plain_path(&marker)? {
+        return Ok(());
+    }
+    let mut lease = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&marker)?;
+    match lease.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Ok(()),
+        Err(fs::TryLockError::Error(err)) => return Err(err),
+    }
+    let expected = ownership(&job)?;
+    if lease.metadata()?.len() != expected.len() as u64 {
+        return Ok(());
+    }
+    let mut actual = vec![0; expected.len()];
+    lease.read_exact(&mut actual)?;
+    if actual != expected.as_bytes() {
+        return Ok(());
+    }
+    let stage = CacheStage { job, _lease: lease };
+    let slot = stage.slot();
+    if slot.try_exists()? {
+        if !plain_path(&slot)? || !slot.is_file() {
+            return Ok(());
+        }
+        fs::remove_file(&slot)?;
+    }
+    stage.finish()
+}
+
+fn recover_staging(root: &Path) -> io::Result<()> {
+    if !root.try_exists()? {
+        return Ok(());
+    }
+    for ancestor in root.ancestors() {
+        if !plain_path(ancestor)? {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+    }
+    let mut first = None;
+    for entry in fs::read_dir(root)? {
+        if let Err(err) = entry.and_then(|e| recover_job(e.path())) {
+            if err.kind() != io::ErrorKind::NotFound {
+                first.get_or_insert(err);
             }
         }
     }
-    Ok(())
+    first.map_or(Ok(()), Err)
+}
+
+pub fn purge_all_staging_roots() -> Result<(), PlatformError> {
+    // Never sweep arbitrary volume-root directories by name. Legacy unmarked
+    // entries cannot be distinguished from third-party data or active jobs.
+    staging_home()
+        .and_then(|path| recover_staging(&path))
+        .map_err(|e| PlatformError::new(map_io_error(&e), e.to_string()))
 }
 
 fn staging_root_candidates(path: &str, source: &Path) -> Result<Vec<PathBuf>, PlatformError> {
@@ -262,6 +396,37 @@ fn last_platform_error(_op: &str) -> PlatformError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_only_purges_interrupted_owned_cache_payloads() {
+        let root = std::env::temp_dir().join(unique_stage_name(Path::new("recovery")));
+        fs::create_dir(&root).unwrap();
+        let stage = CacheStage::create_in(&root).unwrap();
+        let orphan = stage.job.clone();
+        fs::write(stage.slot(), b"cache").unwrap();
+        let unknown = root.join("other-cache-v1");
+        fs::create_dir(&unknown).unwrap();
+        // A copied marker is not valid for another directory.
+        fs::write(unknown.join(OWNER), ownership(&orphan).unwrap()).unwrap();
+        fs::write(unknown.join(PAYLOAD), b"keep").unwrap();
+        fs::write(root.join("unrelated"), b"keep").unwrap();
+        let unexpected = CacheStage::create_in(&root).unwrap();
+        let nested = unexpected.slot().join("keep");
+        fs::create_dir(unexpected.slot()).unwrap();
+        fs::write(&nested, b"keep").unwrap();
+        drop(unexpected);
+
+        recover_staging(&root).unwrap();
+        assert!(stage.slot().exists());
+        drop(stage); // Abandoned before finish, as on process exit.
+        recover_staging(&root).unwrap();
+        recover_staging(&root).unwrap();
+        assert!(!orphan.exists());
+        assert_eq!(fs::read(unknown.join(PAYLOAD)).unwrap(), b"keep");
+        assert_eq!(fs::read(root.join("unrelated")).unwrap(), b"keep");
+        assert_eq!(fs::read(nested).unwrap(), b"keep");
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn stage_and_purge_file_roundtrip() {

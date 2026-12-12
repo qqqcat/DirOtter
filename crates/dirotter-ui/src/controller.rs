@@ -1,12 +1,14 @@
 use crate::{cleanup, CleanupAnalysis, DeleteRequestScope, SelectedTarget};
 use dirotter_actions::{
-    execute_plan_with_progress, DeletionPlan, ExecutionMode, ExecutionProgress, ExecutionReport,
+    execute_plan_with_file_progress, DeletionPlan, ExecutionMode, ExecutionProgress,
+    ExecutionReport,
 };
 use dirotter_core::{NodeId, NodeKind, NodeStore, ScanErrorRecord, ScanSummary};
 use dirotter_scan::RankedPath;
 use eframe::egui;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,6 +25,7 @@ pub(crate) struct MemoryReleaseSession {
 }
 
 pub(crate) struct ResultStoreLoadSession {
+    pub(crate) directory_only: bool,
     pub(crate) relay: Arc<Mutex<ResultStoreLoadRelayState>>,
 }
 
@@ -30,7 +33,22 @@ pub(crate) struct DuplicateScanSession {
     pub(crate) relay: Arc<Mutex<DuplicateScanRelayState>>,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FileStats {
+    pub(crate) processed: usize,
+    pub(crate) failed: usize,
+    pub(crate) bytes: u64,
+}
+
+pub(crate) struct CleanupReceipt {
+    pub(crate) files: FileStats,
+    pub(crate) elapsed: Duration,
+    pub(crate) free_space: Option<(String, u64, u64)>,
+    pub(crate) estimated: u64,
+}
+
 pub(crate) struct DeleteRelayState {
+    pub(crate) files: FileStats,
     pub(crate) started_at: Instant,
     pub(crate) label: String,
     pub(crate) target_count: usize,
@@ -59,11 +77,13 @@ pub(crate) struct MemoryReleaseRelayState {
 }
 
 pub(crate) struct DeleteFinishedPayload {
+    pub(crate) receipt: Option<CleanupReceipt>,
     pub(crate) request: DeleteRequestScope,
     pub(crate) report: ExecutionReport,
 }
 
 pub(crate) struct DeleteFinalizePayload {
+    pub(crate) duplicate_cleanup: bool,
     pub(crate) show_failures: bool,
     pub(crate) report: ExecutionReport,
     pub(crate) store: Option<NodeStore>,
@@ -97,7 +117,9 @@ pub(crate) struct ResultStoreLoadRelayState {
     pub(crate) finished: Option<ResultStoreLoadPayload>,
 }
 
+#[derive(Default)]
 pub(crate) struct DuplicateScanPayload {
+    pub(crate) complete: bool,
     pub(crate) groups: Vec<dirotter_dup::DuplicateGroup>,
 }
 
@@ -105,14 +127,16 @@ pub(crate) struct DuplicateScanPayload {
 pub(crate) struct DuplicateScanState {
     pub(crate) candidate_groups_total: usize,
     pub(crate) candidate_groups_processed: usize,
-    pub(crate) groups_found: usize,
-    pub(crate) duplicate_files_found: usize,
-    pub(crate) reclaimable_bytes_found: u64,
+    pub(crate) candidate_bytes_total: u64,
+    pub(crate) candidate_bytes_processed: u64,
+    pub(crate) candidate_files_total: usize,
+    pub(crate) candidate_files_processed: usize,
 }
 
 #[derive(Default)]
 pub(crate) struct DuplicateScanRelayState {
-    pub(crate) finished: Option<DuplicateScanPayload>,
+    pub(crate) updates: DuplicateScanPayload,
+    pub(crate) processed: Arc<AtomicUsize>,
     pub(crate) snapshot: DuplicateScanState,
 }
 
@@ -124,6 +148,7 @@ pub(crate) struct QueuedDeleteRequest {
 impl DeleteRelayState {
     pub(crate) fn new(request: &DeleteRequestScope, mode: ExecutionMode) -> Self {
         Self {
+            files: FileStats::default(),
             started_at: Instant::now(),
             label: request.label.clone(),
             target_count: request.targets.len(),
@@ -141,6 +166,7 @@ impl DeleteSession {
     pub(crate) fn snapshot(&self) -> DeleteRelayState {
         let relay = self.relay.lock().expect("delete relay lock");
         DeleteRelayState {
+            files: relay.files,
             started_at: relay.started_at,
             label: relay.label.clone(),
             target_count: relay.target_count,
@@ -171,7 +197,9 @@ impl DeleteFinalizeSession {
 impl DuplicateScanSession {
     pub(crate) fn snapshot(&self) -> DuplicateScanState {
         let relay = self.relay.lock().expect("duplicate scan relay lock");
-        relay.snapshot.clone()
+        let mut snapshot = relay.snapshot.clone();
+        snapshot.candidate_files_processed = relay.processed.load(Ordering::Relaxed);
+        snapshot
     }
 }
 
@@ -227,17 +255,65 @@ pub(crate) fn start_delete_session(
     let progress_relay = Arc::clone(&relay);
     let progress_ctx = ctx.clone();
     std::thread::spawn(move || {
-        let report = execute_plan_with_progress(&plan, mode, |progress: ExecutionProgress| {
-            let mut state = progress_relay.lock().expect("delete relay lock");
-            state.completed_count = progress.completed;
-            state.succeeded_count = progress.succeeded;
-            state.failed_count = progress.failed;
-            state.current_path = Some(progress.item.path);
-            drop(state);
-            progress_ctx.request_repaint();
+        let started = Instant::now();
+        let cache = request.selection_origin == dirotter_actions::SelectionOrigin::CacheCleanup;
+        let before = request
+            .targets
+            .first()
+            .filter(|_| cache)
+            .and_then(|target| dirotter_platform::volume_info(&target.path).ok());
+        let mut files = FileStats::default();
+        let mut last_update = None;
+        let report = execute_plan_with_file_progress(
+            &plan,
+            mode,
+            |progress: ExecutionProgress| {
+                let mut state = progress_relay.lock().expect("delete relay lock");
+                state.completed_count = progress.completed;
+                state.succeeded_count = progress.succeeded;
+                state.failed_count = progress.failed;
+                state.current_path = Some(progress.item.path);
+                drop(state);
+                progress_ctx.request_repaint();
+            },
+            |progress| {
+                files = FileStats {
+                    processed: progress.processed_files,
+                    failed: progress.failed_files,
+                    bytes: progress.removed_bytes,
+                };
+                if last_update.is_some_and(|at: Instant| at.elapsed() < Duration::from_millis(100))
+                {
+                    return;
+                }
+                let mut state = progress_relay.lock().expect("delete relay lock");
+                state.files = files;
+                state.current_path = Some(progress.path.to_owned());
+                drop(state);
+                last_update = Some(Instant::now());
+                progress_ctx.request_repaint();
+            },
+        );
+        let receipt = cache.then(|| CleanupReceipt {
+            files,
+            estimated: plan.reclaimable_bytes,
+            elapsed: started.elapsed(),
+            free_space: before.and_then(|volume| {
+                let after = dirotter_platform::volume_info(&volume.mount_point).ok()?;
+                (after.mount_point == volume.mount_point).then_some((
+                    volume.mount_point,
+                    volume.available_bytes,
+                    after.available_bytes,
+                ))
+            }),
         });
         let mut state = relay_state.lock().expect("delete relay lock");
-        state.finished = Some(DeleteFinishedPayload { request, report });
+        state.files = files;
+        state.finished = Some(DeleteFinishedPayload {
+            request,
+            report,
+            receipt,
+        });
         drop(state);
         ctx.request_repaint();
     });
@@ -250,6 +326,7 @@ pub(crate) fn take_finished_delete(session: &DeleteSession) -> Option<DeleteFini
 }
 
 pub(crate) struct DeleteFinalizeInput {
+    pub(crate) duplicate_cleanup: bool,
     pub(crate) show_failures: bool,
     pub(crate) started_at: Instant,
     pub(crate) label: String,
@@ -332,7 +409,7 @@ pub(crate) fn start_delete_finalize_session(
             (
                 None,
                 subtract_summary(summary_before, &targets),
-                prune_cleanup_analysis(input.cleanup_analysis, &removed, &input.report),
+                prune_cleanup_analysis(input.cleanup_analysis, &removed, &targets),
                 filter_ranked_paths(input.live_top_files, &removed),
                 update_ranked_dirs(input.live_top_dirs, &removed, &targets),
                 filter_ranked_paths(input.completed_top_files, &removed),
@@ -341,6 +418,7 @@ pub(crate) fn start_delete_finalize_session(
         };
 
         let payload = DeleteFinalizePayload {
+            duplicate_cleanup: input.duplicate_cleanup,
             show_failures: input.show_failures,
             report: input.report,
             store,
@@ -377,6 +455,7 @@ pub(crate) fn start_result_store_load_session(
     session_root: PathBuf,
     root: String,
     deleted_targets: Vec<SelectedTarget>,
+    directory_only: bool,
 ) -> ResultStoreLoadSession {
     let relay = Arc::new(Mutex::new(ResultStoreLoadRelayState::default()));
     let relay_state = Arc::clone(&relay);
@@ -393,24 +472,35 @@ pub(crate) fn start_result_store_load_session(
                     drop(store);
                     remaining
                 };
-                let summary = Some(summarize_store(Some(&store)).unwrap_or_default());
-                let top_files: Vec<RankedPath> = store
-                    .top_n_largest_files(32)
-                    .into_iter()
-                    .map(|node| (node.path.clone(), node.size_self))
-                    .collect();
-                let top_dirs: Vec<RankedPath> = store
-                    .largest_dirs(32)
-                    .into_iter()
-                    .map(|node| (node.path.clone(), node.size_subtree.max(node.size_self)))
-                    .collect();
-                ResultStoreLoadPayload {
-                    root,
-                    cleanup_analysis: Some(cleanup::build_cleanup_analysis(&store)),
-                    store: Some(store),
-                    summary,
-                    top_files,
-                    top_dirs,
+                if directory_only {
+                    ResultStoreLoadPayload {
+                        root,
+                        store: Some(store),
+                        summary: None,
+                        cleanup_analysis: None,
+                        top_files: Vec::new(),
+                        top_dirs: Vec::new(),
+                    }
+                } else {
+                    let summary = Some(summarize_store(Some(&store)).unwrap_or_default());
+                    let top_files: Vec<RankedPath> = store
+                        .top_n_largest_files(32)
+                        .into_iter()
+                        .map(|node| (node.path.clone(), node.size_self))
+                        .collect();
+                    let top_dirs: Vec<RankedPath> = store
+                        .largest_dirs(32)
+                        .into_iter()
+                        .map(|node| (node.path.clone(), node.size_subtree.max(node.size_self)))
+                        .collect();
+                    ResultStoreLoadPayload {
+                        root,
+                        cleanup_analysis: Some(cleanup::build_cleanup_analysis(&store)),
+                        store: Some(store),
+                        summary,
+                        top_files,
+                        top_dirs,
+                    }
                 }
             }
             _ => ResultStoreLoadPayload {
@@ -427,7 +517,10 @@ pub(crate) fn start_result_store_load_session(
         drop(state);
         ctx.request_repaint();
     });
-    ResultStoreLoadSession { relay }
+    ResultStoreLoadSession {
+        relay,
+        directory_only,
+    }
 }
 
 pub(crate) fn take_finished_result_store_load(
@@ -439,68 +532,86 @@ pub(crate) fn take_finished_result_store_load(
 
 pub(crate) fn start_duplicate_scan_session(
     ctx: egui::Context,
-    store: NodeStore,
-    candidates: Option<Vec<dirotter_dup::DuplicateSizeCandidate>>,
+    store: &NodeStore,
     cfg: dirotter_dup::DupConfig,
 ) -> DuplicateScanSession {
-    let relay = Arc::new(Mutex::new(DuplicateScanRelayState::default()));
-    let relay_state = Arc::clone(&relay);
+    let processed = Arc::new(AtomicUsize::new(0));
+    let relay = Arc::new(Mutex::new(DuplicateScanRelayState {
+        processed: processed.clone(),
+        ..Default::default()
+    }));
+    // Only the active review owns the relay. Switching modes cancels the old worker.
+    let relay_state = Arc::downgrade(&relay);
+    // Live scan batches may be dropped. Snapshot paths from the finished index,
+    // without cloning its other tables onto the UI thread.
+    let files: Vec<_> = store
+        .nodes
+        .iter()
+        .filter(|node| node.kind == NodeKind::File && node.size_self >= cfg.min_candidate_size)
+        .map(|node| (node.size_self, Arc::clone(&node.path)))
+        .collect();
     std::thread::spawn(move || {
-        let mut last_emit = Instant::now();
-        let mut last_processed = 0usize;
-        let mut duplicate_files_found = 0usize;
-        let mut reclaimable_bytes_found = 0u64;
-        let candidates =
-            candidates.unwrap_or_else(|| dirotter_dup::collect_review_candidates(&store, cfg));
-        let groups = dirotter_dup::resolve_duplicates_with_progress(candidates, cfg, |progress| {
-            duplicate_files_found += progress.latest_duplicate_files_found;
-            reclaimable_bytes_found += progress.latest_reclaimable_bytes_found;
-
-            let processed = progress.candidate_groups_processed;
-            let should_emit = processed == progress.candidate_groups_total
-                || processed.saturating_sub(last_processed) >= 128
-                || last_emit.elapsed() >= Duration::from_millis(120);
-            if !should_emit {
-                return;
+        let running = || relay_state.strong_count() != 0;
+        let candidates = dirotter_dup::collect_review_candidates_from_files(
+            files.into_iter().take_while(|_| running()),
+            cfg,
+        );
+        let mut snapshot = DuplicateScanState {
+            candidate_groups_total: candidates.len(),
+            candidate_files_total: candidates.iter().map(|c| c.paths.len()).sum(),
+            ..Default::default()
+        };
+        let sizes: Vec<_> = candidates
+            .iter()
+            .map(|c| c.size.saturating_mul(c.paths.len() as u64))
+            .collect();
+        snapshot.candidate_bytes_total = sizes.iter().copied().fold(0u64, u64::saturating_add);
+        let mut batch = Vec::new();
+        let publish = |snapshot: &DuplicateScanState,
+                       batch: &mut Vec<dirotter_dup::DuplicateGroup>,
+                       complete: bool| {
+            if let Some(relay) = relay_state.upgrade() {
+                let mut state = relay.lock().expect("duplicate scan relay lock");
+                state.snapshot = snapshot.clone();
+                state.updates.groups.append(batch);
+                state.updates.complete = complete;
+                drop(state);
+                ctx.request_repaint();
             }
-
-            let mut state = relay_state.lock().expect("duplicate scan relay lock");
-            state.snapshot = DuplicateScanState {
-                candidate_groups_total: progress.candidate_groups_total,
-                candidate_groups_processed: progress.candidate_groups_processed,
-                groups_found: progress.groups_found,
-                duplicate_files_found,
-                reclaimable_bytes_found,
-            };
-            drop(state);
-            last_emit = Instant::now();
-            last_processed = processed;
-            ctx.request_repaint();
-        });
-
-        let groups_found = groups.len();
-        let duplicate_files_found = groups.iter().map(|group| group.files.len()).sum();
-        let reclaimable_bytes_found = groups.iter().map(|group| group.total_waste).sum();
-
-        let mut state = relay_state.lock().expect("duplicate scan relay lock");
-        state.finished = Some(DuplicateScanPayload { groups });
-        state.snapshot.groups_found = groups_found;
-        state.snapshot.duplicate_files_found = duplicate_files_found;
-        state.snapshot.reclaimable_bytes_found = reclaimable_bytes_found;
-        if state.snapshot.candidate_groups_total > 0 {
-            state.snapshot.candidate_groups_processed = state.snapshot.candidate_groups_total;
+        };
+        publish(&snapshot, &mut batch, false);
+        let mut last_emit = Instant::now();
+        let complete = dirotter_dup::stream_duplicate_groups(
+            candidates,
+            cfg,
+            running,
+            &processed,
+            |progress, mut groups| {
+                snapshot.candidate_groups_processed = progress.candidate_groups_processed;
+                snapshot.candidate_bytes_processed = snapshot
+                    .candidate_bytes_processed
+                    .saturating_add(sizes[progress.candidate_groups_processed - 1]);
+                let first = !groups.is_empty() && progress.groups_found == groups.len();
+                batch.append(&mut groups);
+                if first || last_emit.elapsed() >= Duration::from_millis(120) {
+                    publish(&snapshot, &mut batch, false);
+                    last_emit = Instant::now();
+                }
+            },
+        );
+        if complete {
+            publish(&snapshot, &mut batch, true);
         }
-        drop(state);
-        ctx.request_repaint();
     });
     DuplicateScanSession { relay }
 }
 
-pub(crate) fn take_finished_duplicate_scan(
+pub(crate) fn take_duplicate_updates(
     session: &DuplicateScanSession,
 ) -> Option<DuplicateScanPayload> {
     let mut relay = session.relay.lock().expect("duplicate scan relay lock");
-    relay.finished.take()
+    (relay.updates.complete || !relay.updates.groups.is_empty())
+        .then(|| std::mem::take(&mut relay.updates))
 }
 
 fn filter_ranked_paths(items: Vec<RankedPath>, removed: &RemovedPaths<'_>) -> Vec<RankedPath> {
@@ -625,27 +736,25 @@ fn subtract_summary(summary: ScanSummary, targets: &[SelectedTarget]) -> ScanSum
 fn prune_cleanup_analysis(
     analysis: Option<CleanupAnalysis>,
     removed: &RemovedPaths<'_>,
-    report: &ExecutionReport,
+    targets: &[SelectedTarget],
 ) -> Option<CleanupAnalysis> {
     let mut analysis = analysis?;
-    for result in report
+    // A retry can target a file inside a previously partially cleared folder.
+    for item in analysis
         .items
-        .iter()
-        .filter(|item| !item.removed_paths.is_empty())
+        .iter_mut()
+        .filter(|i| i.target.kind == NodeKind::Dir)
     {
-        if let Some(item) = analysis
-            .items
-            .iter_mut()
-            .find(|item| item.target.path.as_ref() == result.path)
-        {
-            let target = &mut item.target;
-            target.size_bytes = target.size_bytes.saturating_sub(result.removed_bytes);
-            for (_, is_dir, _) in &result.removed_paths {
-                if *is_dir {
-                    target.dir_count = target.dir_count.saturating_sub(1);
-                } else {
-                    target.file_count = target.file_count.saturating_sub(1);
-                }
+        let parent = &mut item.target;
+        for child in targets {
+            if child
+                .path
+                .strip_prefix(parent.path.as_ref())
+                .is_some_and(|rest| rest.starts_with(['\\', '/']))
+            {
+                parent.size_bytes = parent.size_bytes.saturating_sub(child.size_bytes);
+                parent.file_count = parent.file_count.saturating_sub(child.file_count);
+                parent.dir_count = parent.dir_count.saturating_sub(child.dir_count);
             }
         }
     }
@@ -694,4 +803,65 @@ fn prune_cleanup_analysis(
     analysis.reclaimable_bytes = reclaimable_bytes;
     analysis.quick_clean_bytes = quick_clean_bytes;
     Some(analysis)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn duplicate_worker_uses_the_completed_index_and_reports_confirmed_copies_only() {
+        let root = std::env::temp_dir().join(format!("dirotter-dup-worker-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let mut store = NodeStore::default();
+        for (name, contents) in [("a", "same"), ("b", "else"), ("c", "same")] {
+            let path = root.join(name);
+            fs::write(&path, contents).unwrap();
+            store.add_node(
+                None,
+                name.into(),
+                path.to_string_lossy().into_owned(),
+                NodeKind::File,
+                4,
+            );
+        }
+        let cfg = dirotter_dup::DupConfig {
+            min_candidate_size: 1,
+            min_candidate_total_waste: 1,
+            ..Default::default()
+        };
+        let session = start_duplicate_scan_session(egui::Context::default(), &store, cfg);
+        drop(store);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut groups = Vec::new();
+        loop {
+            if let Some(result) = take_duplicate_updates(&session) {
+                groups.extend(result.groups);
+                if result.complete {
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "duplicate verification timed out"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for name in ["a", "b", "c"] {
+            fs::remove_file(root.join(name)).unwrap();
+        }
+        fs::remove_dir(root).unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].files.len(), 2);
+        assert!(take_duplicate_updates(&session).is_none());
+        let progress = session.snapshot();
+        assert_eq!(progress.candidate_groups_total, 1);
+        assert_eq!(progress.candidate_groups_processed, 1);
+        assert_eq!(progress.candidate_files_processed, 3);
+        assert_eq!(progress.candidate_files_total, 3);
+        assert_eq!(progress.candidate_bytes_total, 12);
+        assert_eq!(progress.candidate_bytes_processed, 12);
+        assert_eq!(groups[0].total_waste, 4);
+    }
 }

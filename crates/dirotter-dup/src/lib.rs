@@ -1,12 +1,13 @@
 use dirotter_core::{NodeKind, NodeStore, RiskLevel};
-use dirotter_platform::stable_file_identity;
+use dirotter_platform::{open_regular_file, stable_file_identity, FileIdentity};
 use rayon::{prelude::*, ThreadPool, ThreadPoolBuilder};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 thread_local! {
@@ -134,49 +135,57 @@ impl Default for DupConfig {
 }
 
 pub fn collect_size_candidates(store: &NodeStore) -> Vec<DuplicateSizeCandidate> {
-    let mut by_size: HashMap<u64, Vec<String>> = HashMap::new();
-    for node in &store.nodes {
-        if matches!(node.kind, NodeKind::File) && node.size_self > 0 {
-            by_size
-                .entry(node.size_self)
-                .or_default()
-                .push(store.node_path(node).to_string());
-        }
-    }
-
-    let mut candidates: Vec<_> = by_size
-        .into_iter()
-        .filter_map(|(size, paths)| {
-            let paths = prune_same_identity_paths(paths);
-            (paths.len() >= 2).then_some(DuplicateSizeCandidate { size, paths })
-        })
-        .collect();
+    let mut candidates = collect_review_candidates(
+        store,
+        DupConfig {
+            min_candidate_size: 1,
+            min_candidate_total_waste: 1,
+            ..DupConfig::default()
+        },
+    );
+    candidates.retain_mut(|candidate| {
+        candidate.paths = prune_same_identity_paths(std::mem::take(&mut candidate.paths));
+        candidate.paths.len() >= 2
+    });
     sort_size_candidates(&mut candidates);
     candidates
 }
 
 pub fn collect_review_candidates(store: &NodeStore, cfg: DupConfig) -> Vec<DuplicateSizeCandidate> {
-    let mut by_size: HashMap<u64, Vec<String>> = HashMap::new();
-    for node in &store.nodes {
-        if matches!(node.kind, NodeKind::File)
-            && node.size_self >= cfg.min_candidate_size
-            && (!cfg.quick_actionable_only
-                || allow_quick_duplicate_candidate_path(store.node_path(node)))
+    collect_review_candidates_from_files(
+        store
+            .nodes
+            .iter()
+            .filter(|node| node.kind == NodeKind::File)
+            .map(|node| (node.size_self, node.path.clone())),
+        cfg,
+    )
+}
+
+/// Group paths without filesystem I/O. Resolve hard links only for actual content matches.
+pub fn collect_review_candidates_from_files(
+    files: impl IntoIterator<Item = (u64, Arc<str>)>,
+    cfg: DupConfig,
+) -> Vec<DuplicateSizeCandidate> {
+    let mut by_size: HashMap<u64, Vec<Arc<str>>> = HashMap::new();
+    for (size, path) in files {
+        if size >= cfg.min_candidate_size.max(1)
+            && (!cfg.quick_actionable_only || allow_fast_review_path(&path))
         {
-            by_size
-                .entry(node.size_self)
-                .or_default()
-                .push(store.node_path(node).to_string());
+            by_size.entry(size).or_default().push(path);
         }
     }
 
     let mut candidates: Vec<_> = by_size
         .into_iter()
         .filter_map(|(size, paths)| {
-            let paths = prune_same_identity_paths(paths);
             let total_waste = size.saturating_mul(paths.len().saturating_sub(1) as u64);
-            (paths.len() >= 2 && total_waste >= cfg.min_candidate_total_waste)
-                .then_some(DuplicateSizeCandidate { size, paths })
+            (paths.len() >= 2 && total_waste >= cfg.min_candidate_total_waste).then(|| {
+                DuplicateSizeCandidate {
+                    size,
+                    paths: paths.into_iter().map(|p| p.to_string()).collect(),
+                }
+            })
         })
         .collect();
     sort_size_candidates(&mut candidates);
@@ -184,10 +193,11 @@ pub fn collect_review_candidates(store: &NodeStore, cfg: DupConfig) -> Vec<Dupli
 }
 
 pub fn sort_size_candidates(candidates: &mut [DuplicateSizeCandidate]) {
+    // Give the UI useful groups early without excluding a single small file.
     candidates.sort_by(|a, b| {
-        a.paths
-            .len()
-            .cmp(&b.paths.len())
+        (a.size < 256 * 1024)
+            .cmp(&(b.size < 256 * 1024))
+            .then_with(|| a.paths.len().cmp(&b.paths.len()))
             .then_with(|| candidate_work_hint(a).cmp(&candidate_work_hint(b)))
             .then_with(|| a.size.cmp(&b.size))
     });
@@ -200,43 +210,34 @@ pub fn detect_duplicates(store: &NodeStore, cfg: DupConfig) -> Vec<DuplicateGrou
 pub fn resolve_duplicates_with_progress<F>(
     candidates: Vec<DuplicateSizeCandidate>,
     cfg: DupConfig,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Vec<DuplicateGroup>
 where
     F: FnMut(DuplicateProgress),
 {
-    let total = candidates.len();
+    resolve_duplicates_while(candidates, cfg, || true, on_progress)
+}
+
+/// A cancelled review never publishes a partial result as a completed review.
+pub fn resolve_duplicates_while(
+    candidates: Vec<DuplicateSizeCandidate>,
+    cfg: DupConfig,
+    should_continue: impl Fn() -> bool + Sync,
+    mut on_progress: impl FnMut(DuplicateProgress),
+) -> Vec<DuplicateGroup> {
     let mut groups = Vec::new();
-    let mut next_group_id = 1u64;
-    let hash_pool = duplicate_hash_pool();
-
-    for (candidate_index, candidate) in candidates.into_iter().enumerate() {
-        let new_groups = resolve_candidate_group(candidate, cfg, &mut next_group_id, hash_pool);
-        let latest_groups_found = new_groups.len();
-        let latest_duplicate_files_found = new_groups.iter().map(|group| group.files.len()).sum();
-        let latest_reclaimable_bytes_found = new_groups.iter().map(|group| group.total_waste).sum();
-        groups.extend(new_groups);
-        on_progress(DuplicateProgress {
-            candidate_groups_total: total,
-            candidate_groups_processed: candidate_index + 1,
-            groups_found: groups.len(),
-            latest_groups_found,
-            latest_duplicate_files_found,
-            latest_reclaimable_bytes_found,
-        });
-
-        if total == 0 && latest_groups_found == 0 {
-            on_progress(DuplicateProgress {
-                candidate_groups_total: 0,
-                candidate_groups_processed: 0,
-                groups_found: 0,
-                latest_groups_found: 0,
-                latest_duplicate_files_found: 0,
-                latest_reclaimable_bytes_found: 0,
-            });
-        }
+    if !stream_duplicate_groups(
+        candidates,
+        cfg,
+        should_continue,
+        &Default::default(),
+        |progress, matches| {
+            groups.extend(matches);
+            on_progress(progress);
+        },
+    ) {
+        return Vec::new();
     }
-
     groups.sort_by(|a, b| {
         b.total_waste
             .cmp(&a.total_waste)
@@ -244,169 +245,207 @@ where
             .then_with(|| a.id.cmp(&b.id))
     });
     groups
+}
+
+/// Deliver verified groups without copying their paths or waiting for the entire drive.
+/// Returns false if the caller cancelled the review.
+pub fn stream_duplicate_groups(
+    candidates: Vec<DuplicateSizeCandidate>,
+    cfg: DupConfig,
+    should_continue: impl Fn() -> bool + Sync,
+    processed_files: &AtomicUsize,
+    mut publish: impl FnMut(DuplicateProgress, Vec<DuplicateGroup>),
+) -> bool {
+    let total = candidates.len();
+    let mut groups_found = 0;
+    let hash_pool = duplicate_hash_pool();
+    let mut candidates = candidates.into_iter().enumerate();
+    // Parallelise across sizes as well as within a bucket. Bound the amount of
+    // work in flight so a large bucket cannot hold up all progress updates.
+    while candidates.len() > 0 {
+        let mut batch = Vec::with_capacity(128);
+        let mut bytes = 0;
+        let mut files = 0;
+        for (index, candidate) in candidates.by_ref().take(128) {
+            bytes = candidate_work_hint(&candidate).saturating_add(bytes);
+            files += candidate.paths.len();
+            batch.push((index, candidate));
+            if bytes >= 32 * 1024 * 1024 || files >= 1024 {
+                break;
+            }
+        }
+        let results: Vec<_> = hash_pool.install(|| {
+            batch
+                .into_par_iter()
+                .map(|(index, candidate)| {
+                    let matches = resolve_candidate_group(
+                        candidate,
+                        cfg,
+                        hash_pool,
+                        &should_continue,
+                        processed_files,
+                    );
+                    (index, matches)
+                })
+                .collect()
+        });
+        // Indexed collection keeps IDs and callbacks in candidate order.
+        for (candidate_index, mut new_groups) in results {
+            if !should_continue() {
+                return false;
+            }
+            for (offset, group) in new_groups.iter_mut().enumerate() {
+                group.id = (groups_found + offset + 1) as u64;
+            }
+            let latest_groups_found = new_groups.len();
+            let latest_duplicate_files_found =
+                new_groups.iter().map(|group| group.files.len()).sum();
+            let latest_reclaimable_bytes_found =
+                new_groups.iter().map(|group| group.total_waste).sum();
+            groups_found += latest_groups_found;
+            publish(
+                DuplicateProgress {
+                    candidate_groups_total: total,
+                    candidate_groups_processed: candidate_index + 1,
+                    groups_found,
+                    latest_groups_found,
+                    latest_duplicate_files_found,
+                    latest_reclaimable_bytes_found,
+                },
+                new_groups,
+            );
+        }
+    }
+
+    should_continue()
 }
 
 fn resolve_candidate_group(
     candidate: DuplicateSizeCandidate,
     cfg: DupConfig,
-    next_group_id: &mut u64,
     hash_pool: &ThreadPool,
+    should_continue: &(dyn Fn() -> bool + Sync),
+    processed: &AtomicUsize,
 ) -> Vec<DuplicateGroup> {
-    if candidate.size <= cfg.small_file_full_hash_max {
-        return resolve_exact_group(candidate, next_group_id, hash_pool);
+    let size = candidate.size;
+    let mut groups = Vec::new();
+    if !should_continue() {
+        return groups;
+    }
+    if let [left, right] = candidate.paths.as_slice() {
+        let result = compare_pair(left, right, size, should_continue);
+        if let Ok(Some(group)) = result {
+            groups.push(group);
+        }
+        processed.fetch_add(2, Ordering::Relaxed);
+        return groups;
     }
 
-    let partial_entries: Vec<([u8; 32], String)> = hash_pool.install(|| {
-        candidate
-            .paths
+    // Small files need just one open and one sequential pass. For larger files
+    // discard unique samples first. Never hold a handle per file in huge buckets.
+    let mut paths = candidate.paths;
+    let initial_count = paths.len();
+    if size > cfg.small_file_full_hash_max {
+        let samples: Vec<_> = hash_pool.install(|| {
+            paths
+                .into_par_iter()
+                .filter_map(|path| {
+                    if !should_continue() {
+                        return None;
+                    }
+                    let hash = sample_fingerprint(Path::new(&path), size, cfg).ok()?;
+                    Some((hash, path))
+                })
+                .collect()
+        });
+        let mut buckets = HashMap::<_, Vec<String>>::new();
+        for (hash, path) in samples {
+            buckets.entry(hash).or_default().push(path);
+        }
+        paths = buckets
+            .into_values()
+            .filter(|bucket| bucket.len() > 1)
+            .flatten()
+            .collect();
+        processed.fetch_add(initial_count - paths.len(), Ordering::Relaxed);
+    }
+    let verified: Vec<_> = hash_pool.install(|| {
+        paths
             .into_par_iter()
-            .map(|path| {
-                let sig = partial_fingerprint(Path::new(&path), cfg.partial_bytes)
-                    .unwrap_or_else(|_| hash_bytes(path.as_bytes()));
-                (sig, path)
+            .filter_map(|path| {
+                if !should_continue() {
+                    return None;
+                }
+                let result = hash_candidate(path, size, should_continue);
+                processed.fetch_add(1, Ordering::Relaxed);
+                result.ok()
             })
             .collect()
     });
-
-    let mut partial_bucket: HashMap<[u8; 32], Vec<String>> = HashMap::new();
-    for (sig, path) in partial_entries {
-        partial_bucket.entry(sig).or_default().push(path);
+    let mut by_hash: HashMap<_, Vec<VerifiedCopy>> = HashMap::new();
+    for (hash, copy) in verified {
+        by_hash.entry(hash).or_default().push(copy);
     }
-
-    let mut groups = Vec::new();
-    for (_, partial_paths) in partial_bucket {
-        if partial_paths.len() < 2 {
-            continue;
+    for copies in by_hash.into_values().filter(|copies| copies.len() > 1) {
+        if !should_continue() {
+            break;
         }
-
-        let sample_buckets: Vec<Vec<String>> = if candidate.size >= cfg.full_hash_min_size {
-            let sample_entries: Vec<([u8; 32], String)> = hash_pool.install(|| {
-                partial_paths
-                    .into_par_iter()
-                    .map(|path| {
-                        let sig = sample_fingerprint(
-                            Path::new(&path),
-                            cfg.sample_bytes,
-                            sample_point_count(candidate.size, cfg),
-                        )
-                        .unwrap_or_else(|_| hash_bytes(path.as_bytes()));
-                        (sig, path)
-                    })
-                    .collect()
-            });
-            let mut sample_bucket: HashMap<[u8; 32], Vec<String>> = HashMap::new();
-            for (sig, path) in sample_entries {
-                sample_bucket.entry(sig).or_default().push(path);
-            }
-            sample_bucket
-                .into_values()
-                .filter(|paths| paths.len() >= 2)
-                .collect()
-        } else {
-            vec![partial_paths]
-        };
-
-        for final_paths in sample_buckets {
-            if final_paths.len() < 2 {
-                continue;
-            }
-
-            if final_paths.len() == 2 && candidate.size > cfg.partial_bytes as u64 {
-                let left = Path::new(&final_paths[0]);
-                let right = Path::new(&final_paths[1]);
-                let identical = hash_pool
-                    .install(|| files_are_identical(left, right))
-                    .unwrap_or(false);
-                if !identical {
-                    continue;
-                }
-                push_duplicate_group(candidate.size, final_paths, next_group_id, &mut groups);
-                continue;
-            }
-
-            let full_entries: Vec<([u8; 32], String)> = hash_pool.install(|| {
-                final_paths
-                    .into_par_iter()
-                    .map(|path| {
-                        let hash = if candidate.size <= cfg.partial_bytes as u64 {
-                            partial_fingerprint(Path::new(&path), cfg.partial_bytes)
-                                .unwrap_or_else(|_| hash_bytes(path.as_bytes()))
-                        } else {
-                            full_hash(Path::new(&path))
-                                .unwrap_or_else(|_| hash_bytes(path.as_bytes()))
-                        };
-                        (hash, path)
-                    })
-                    .collect()
-            });
-
-            let mut full_bucket: HashMap<[u8; 32], Vec<String>> = HashMap::new();
-            for (hash, path) in full_entries {
-                full_bucket.entry(hash).or_default().push(path);
-            }
-
-            for (_, exact_paths) in full_bucket {
-                if exact_paths.len() < 2 {
-                    continue;
-                }
-                push_duplicate_group(candidate.size, exact_paths, next_group_id, &mut groups);
-            }
+        let mut seen = std::collections::HashSet::new();
+        let mut files: Vec<_> = copies
+            .into_iter()
+            .filter(|copy| seen.insert((copy.identity.dev, copy.identity.inode)))
+            .map(|copy| copy.entry(size))
+            .collect();
+        if files.len() >= 2 {
+            files.sort_by(|a, b| a.path.cmp(&b.path));
+            groups.push(group_from_verified_files(0, size, files));
         }
     }
-
-    groups.sort_by(|a, b| {
-        b.total_waste
-            .cmp(&a.total_waste)
-            .then_with(|| b.size.cmp(&a.size))
-            .then_with(|| a.id.cmp(&b.id))
-    });
     groups
 }
 
-fn resolve_exact_group(
-    candidate: DuplicateSizeCandidate,
-    next_group_id: &mut u64,
-    hash_pool: &ThreadPool,
-) -> Vec<DuplicateGroup> {
-    let full_entries: Vec<([u8; 32], String)> = hash_pool.install(|| {
-        candidate
-            .paths
-            .into_par_iter()
-            .map(|path| {
-                let hash =
-                    full_hash(Path::new(&path)).unwrap_or_else(|_| hash_bytes(path.as_bytes()));
-                (hash, path)
-            })
-            .collect()
-    });
+struct VerifiedCopy {
+    path: String,
+    metadata: std::fs::Metadata,
+    identity: FileIdentity,
+}
 
-    let mut full_bucket: HashMap<[u8; 32], Vec<String>> = HashMap::new();
-    for (hash, path) in full_entries {
-        full_bucket.entry(hash).or_default().push(path);
+impl VerifiedCopy {
+    fn entry(self, size: u64) -> DuplicateFileEntry {
+        file_entry(self.path, size, Some(&self.metadata))
     }
+}
 
-    let mut groups = Vec::new();
-    for exact_paths in full_bucket.into_values() {
-        if exact_paths.len() < 2 {
-            continue;
-        }
-        push_duplicate_group(candidate.size, exact_paths, next_group_id, &mut groups);
+fn compare_pair(
+    left: &str,
+    right: &str,
+    size: u64,
+    should_continue: &dyn Fn() -> bool,
+) -> io::Result<Option<DuplicateGroup>> {
+    let (mut a, meta_a, id_a) = open_regular_file(Path::new(left))?;
+    let (mut b, meta_b, id_b) = open_regular_file(Path::new(right))?;
+    if id_a == id_b
+        || meta_a.len() != size
+        || meta_b.len() != size
+        || !files_are_identical(&mut a, &mut b, size, should_continue)?
+    {
+        return Ok(None);
     }
-
-    groups.sort_by(|a, b| {
-        b.total_waste
-            .cmp(&a.total_waste)
-            .then_with(|| b.size.cmp(&a.size))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    groups
+    let mut files = vec![
+        file_entry(left.to_owned(), size, Some(&meta_a)),
+        file_entry(right.to_owned(), size, Some(&meta_b)),
+    ];
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(Some(group_from_verified_files(0, size, files)))
 }
 
 fn duplicate_hash_pool() -> &'static ThreadPool {
     static POOL: OnceLock<ThreadPool> = OnceLock::new();
     POOL.get_or_init(|| {
         let threads = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(2, 4))
+            // Small files often spend most of their time waiting for the filesystem.
+            // Keep enough reads in flight to overlap that latency, with a fixed ceiling.
+            .map(|n| (n.get() * 2).clamp(4, 16))
             .unwrap_or(2);
         ThreadPoolBuilder::new()
             .num_threads(threads)
@@ -448,17 +487,20 @@ fn sample_point_count(size: u64, cfg: DupConfig) -> usize {
     }
 }
 
+#[cfg(test)]
 fn build_file_entry(path: &str, size: u64) -> DuplicateFileEntry {
-    let metadata = std::fs::metadata(path).ok();
+    file_entry(path.to_owned(), size, None)
+}
+
+fn file_entry(path: String, size: u64, metadata: Option<&std::fs::Metadata>) -> DuplicateFileEntry {
     let modified_unix_secs = metadata
-        .as_ref()
         .and_then(|meta| meta.modified().ok())
         .and_then(system_time_to_unix);
-    let (hidden, system) = file_attribute_flags(path, metadata.as_ref());
-    let location = classify_location(path);
+    let (hidden, system) = file_attribute_flags(&path, metadata);
+    let location = classify_location(&path);
 
     let mut entry = DuplicateFileEntry {
-        path: path.to_string(),
+        path,
         size,
         modified_unix_secs,
         location,
@@ -590,6 +632,18 @@ fn recommend_keep_index(files: &[DuplicateFileEntry]) -> usize {
         })
         .map(|(index, _)| index)
         .unwrap_or(0)
+}
+
+// Discovery includes personal data, but never relaxes the stricter auto-selection policy.
+fn allow_fast_review_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase().replace('/', "\\");
+    let ext = file_extension(path);
+    !is_never_auto_path(&lower)
+        && !is_runtime_extension(ext.as_deref())
+        && !lower.contains("\\node_modules\\")
+        && !lower.contains("\\site-packages\\")
+        && (!matches!(ext.as_deref(), Some("msi" | "msp" | "cab"))
+            || lower.contains("\\downloads\\"))
 }
 
 pub fn allow_quick_duplicate_candidate_path(path: &str) -> bool {
@@ -726,7 +780,11 @@ fn safety_decision_for_group(files: &[DuplicateFileEntry]) -> DuplicateSafetyDec
 
     let class = if has_never {
         DuplicateSafetyClass::NeverAutoDelete
-    } else if has_manual {
+    } else if has_manual
+        || !files
+            .iter()
+            .all(|file| allow_quick_duplicate_candidate_path(&file.path))
+    {
         DuplicateSafetyClass::ManualReview
     } else if has_cautious {
         DuplicateSafetyClass::CautiousAuto
@@ -790,32 +848,17 @@ fn looks_like_duplicate_copy_name(path: &str) -> bool {
         || lower.contains("(2)")
 }
 
-fn partial_fingerprint(path: &Path, n: usize) -> io::Result<[u8; 32]> {
-    let mut file = File::open(path)?;
-    let len = file.metadata()?.len();
-    let mut hasher = blake3::Hasher::new();
-    with_small_io_buffer(n.max(1), |buf| -> io::Result<()> {
-        let usable = n.max(1);
-        let head_n = file.read(&mut buf[..usable])?;
-        hasher.update(&buf[..head_n]);
-
-        if len > n as u64 {
-            let tail_n = (n as u64).min(len) as usize;
-            file.seek(SeekFrom::End(-(tail_n as i64)))?;
-            file.read_exact(&mut buf[..tail_n])?;
-            hasher.update(&buf[..tail_n]);
-        }
-        Ok(())
-    })?;
-
-    let mut out = [0u8; 32];
-    out.copy_from_slice(hasher.finalize().as_bytes());
-    Ok(out)
-}
-
-fn sample_fingerprint(path: &Path, n: usize, sample_points: usize) -> io::Result<[u8; 32]> {
-    let mut file = File::open(path)?;
-    let len = file.metadata()?.len();
+fn sample_fingerprint(path: &Path, len: u64, cfg: DupConfig) -> io::Result<[u8; 32]> {
+    let (mut file, meta, _) = open_regular_file(path)?;
+    if meta.len() != len {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let sample_points = if len >= cfg.full_hash_min_size {
+        sample_point_count(len, cfg)
+    } else {
+        2
+    };
+    let n = cfg.partial_bytes.min(cfg.sample_bytes);
     let mut hasher = blake3::Hasher::new();
     hasher.update(&len.to_le_bytes());
 
@@ -827,8 +870,8 @@ fn sample_fingerprint(path: &Path, n: usize, sample_points: usize) -> io::Result
     with_small_io_buffer(chunk_len as usize, |buf| -> io::Result<()> {
         for offset in offsets {
             file.seek(SeekFrom::Start(offset))?;
-            let read_n = file.read(&mut buf[..chunk_len as usize])?;
-            hasher.update(&buf[..read_n]);
+            file.read_exact(&mut buf[..chunk_len as usize])?;
+            hasher.update(&buf[..chunk_len as usize]);
         }
         Ok(())
     })?;
@@ -856,54 +899,85 @@ fn sample_offsets(len: u64, chunk_len: u64, sample_points: usize) -> Vec<u64> {
         .collect()
 }
 
-fn full_hash(path: &Path) -> io::Result<[u8; 32]> {
-    let mut file = File::open(path)?;
+fn hash_candidate(
+    path: String,
+    size: u64,
+    should_continue: &dyn Fn() -> bool,
+) -> io::Result<([u8; 32], VerifiedCopy)> {
+    let (mut file, metadata, identity) = open_regular_file(Path::new(&path))?;
+    if metadata.len() != size {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     let mut hasher = blake3::Hasher::new();
     with_large_io_buffer(256 * 1024, |buf| -> io::Result<()> {
-        loop {
-            let read_n = file.read(&mut buf[..256 * 1024])?;
-            if read_n == 0 {
-                break;
+        let mut remaining = size;
+        while remaining > 0 {
+            if !should_continue() {
+                return Err(io::ErrorKind::Interrupted.into());
             }
-            hasher.update(&buf[..read_n]);
+            let chunk = remaining.min(buf.len() as u64) as usize;
+            file.read_exact(&mut buf[..chunk])?;
+            hasher.update(&buf[..chunk]);
+            remaining -= chunk as u64;
+        }
+        if file.read(&mut [0])? != 0 {
+            return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(())
     })?;
-    let mut out = [0u8; 32];
-    out.copy_from_slice(hasher.finalize().as_bytes());
-    Ok(out)
+    Ok((
+        *hasher.finalize().as_bytes(),
+        VerifiedCopy {
+            path,
+            metadata,
+            identity,
+        },
+    ))
 }
 
-fn hash_bytes(bytes: &[u8]) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    out.copy_from_slice(blake3::hash(bytes).as_bytes());
-    out
-}
-
-fn files_are_identical(left: &Path, right: &Path) -> io::Result<bool> {
-    let left_meta = std::fs::metadata(left)?;
-    let right_meta = std::fs::metadata(right)?;
-    if left_meta.len() != right_meta.len() {
-        return Ok(false);
-    }
-
-    let mut left_file = File::open(left)?;
-    let mut right_file = File::open(right)?;
-    let mut right_buf = [0u8; 256 * 1024];
-    with_large_io_buffer(256 * 1024, |left_buf| -> io::Result<bool> {
-        loop {
-            let left_n = left_file.read(&mut left_buf[..256 * 1024])?;
-            let right_n = right_file.read(&mut right_buf)?;
-            if left_n != right_n {
-                return Ok(false);
+fn files_are_identical(
+    left_file: &mut File,
+    right_file: &mut File,
+    size: u64,
+    should_continue: &dyn Fn() -> bool,
+) -> io::Result<bool> {
+    const BLOCK: usize = 256 * 1024;
+    with_large_io_buffer(2 * BLOCK, |buffer| {
+        let (left_buf, right_buf) = buffer.split_at_mut(BLOCK);
+        let mut compare = |left: &mut File, right: &mut File, n: usize| -> io::Result<bool> {
+            left.read_exact(&mut left_buf[..n])?;
+            right.read_exact(&mut right_buf[..n])?;
+            Ok(left_buf[..n] == right_buf[..n])
+        };
+        if size > 1024 * 1024 {
+            // Reject differing headers, trailers and middles on the same handles.
+            // Successful samples never replace exact comparison.
+            const SAMPLE: u64 = 32 * 1024;
+            for offset in [0, size - SAMPLE, size / 2] {
+                if !should_continue() {
+                    return Ok(false);
+                }
+                left_file.seek(SeekFrom::Start(offset))?;
+                right_file.seek(SeekFrom::Start(offset))?;
+                if !compare(left_file, right_file, SAMPLE as usize)? {
+                    return Ok(false);
+                }
             }
-            if left_n == 0 {
-                return Ok(true);
-            }
-            if left_buf[..left_n] != right_buf[..right_n] {
-                return Ok(false);
-            }
+            left_file.rewind()?;
+            right_file.rewind()?;
         }
+        let mut remaining = size;
+        while remaining > 0 {
+            if !should_continue() {
+                return Ok(false);
+            }
+            let chunk = remaining.min(BLOCK as u64) as usize;
+            if !compare(left_file, right_file, chunk)? {
+                return Ok(false);
+            }
+            remaining -= chunk as u64;
+        }
+        Ok(left_file.read(&mut [0])? == 0 && right_file.read(&mut [0])? == 0)
     })
 }
 
@@ -927,20 +1001,13 @@ fn with_large_io_buffer<T>(size: usize, f: impl FnOnce(&mut Vec<u8>) -> T) -> T 
     })
 }
 
-fn push_duplicate_group(
+/// Recalculate the recommendation and risk after removing confirmed deletions.
+pub fn group_from_verified_files(
+    id: u64,
     size: u64,
-    exact_paths: Vec<String>,
-    next_group_id: &mut u64,
-    groups: &mut Vec<DuplicateGroup>,
-) {
-    let mut files: Vec<DuplicateFileEntry> = exact_paths
-        .iter()
-        .map(|path| build_file_entry(path, size))
-        .collect();
-    if files.len() < 2 {
-        return;
-    }
-
+    files: Vec<DuplicateFileEntry>,
+) -> DuplicateGroup {
+    debug_assert!(files.len() >= 2);
     let recommended_keep_index = recommend_keep_index(&files);
     let total_waste = size.saturating_mul((files.len() as u64).saturating_sub(1));
     let safety = safety_decision_for_group(&files);
@@ -950,26 +1017,15 @@ fn push_duplicate_group(
         DuplicateSafetyClass::CautiousAuto => RiskLevel::Medium,
         DuplicateSafetyClass::SafeAuto => RiskLevel::Low,
     };
-    files.sort_by(|a, b| a.path.cmp(&b.path));
-    let recommended_keep_path = files
-        .get(recommended_keep_index)
-        .map(|file| file.path.clone())
-        .unwrap_or_default();
-    let recommended_keep_index = files
-        .iter()
-        .position(|file| file.path == recommended_keep_path)
-        .unwrap_or(0);
-
-    groups.push(DuplicateGroup {
-        id: *next_group_id,
+    DuplicateGroup {
+        id,
         size,
         files,
         total_waste,
         risk,
         safety,
         recommended_keep_index,
-    });
-    *next_group_id = next_group_id.saturating_add(1);
+    }
 }
 
 #[cfg(test)]
@@ -1015,17 +1071,238 @@ mod tests {
             }
         }
 
-        let groups = detect_duplicates(
-            &store,
-            DupConfig {
-                min_candidate_size: 0,
-                min_candidate_total_waste: 0,
-                ..DupConfig::default()
-            },
-        );
-        assert!(groups.len() >= 2, "expected at least two duplicate groups");
+        let full = DupConfig {
+            min_candidate_size: 1,
+            min_candidate_total_waste: 1,
+            ..DupConfig::default()
+        };
+        assert!(detect_duplicates(&store, DupConfig::default()).is_empty());
+        let groups = detect_duplicates(&store, full);
+        assert_eq!(groups.len(), 2);
         assert!(groups.iter().all(|group| group.files.len() >= 2));
         assert!(groups.iter().all(|group| group.total_waste >= group.size));
+    }
+
+    #[test]
+    fn multistage_review_counts_each_candidate_once_and_only_keeps_exact_copies() {
+        let fixture = dirotter_testkit::FixtureTree::sample().expect("fixture");
+        let size = 2 * 1024 * 1024;
+        let paths: Vec<_> = (0..5)
+            .map(|i| {
+                let path = fixture.root.join(format!("candidate-{i}"));
+                let mut data = vec![0; size];
+                match i {
+                    2 => data[size / 4] = 1, // Same samples, different full hash.
+                    3 => data[0] = 1,        // No sample match.
+                    4 => data.truncate(10),  // Snapshot is stale.
+                    _ => {}
+                }
+                std::fs::write(&path, data).unwrap();
+                path.display().to_string()
+            })
+            .collect();
+        let processed = AtomicUsize::new(0);
+        let groups = resolve_candidate_group(
+            DuplicateSizeCandidate {
+                size: size as u64,
+                paths,
+            },
+            DupConfig::default(),
+            duplicate_hash_pool(),
+            &|| true,
+            &processed,
+        );
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].files.len(), 2);
+        assert_eq!(processed.load(Ordering::Relaxed), 5);
+    }
+
+    #[test]
+    fn prebuilt_candidates_ignore_aliases_and_keep_the_recommended_file_after_sort() {
+        let fixture = dirotter_testkit::FixtureTree::sample().expect("fixture");
+        let first = fixture.root.join("z");
+        let alias = fixture.root.join("link");
+        let copy = fixture.root.join("a-much-longer-copy");
+        std::fs::write(&first, b"abc").unwrap();
+        std::fs::hard_link(&first, &alias).unwrap();
+        std::fs::copy(&first, &copy).unwrap();
+        let candidate = DuplicateSizeCandidate {
+            size: 3,
+            paths: [&first, &alias, &copy]
+                .map(|p| p.display().to_string())
+                .into(),
+        };
+        let groups =
+            resolve_duplicates_with_progress(vec![candidate], DupConfig::default(), |_| {});
+        assert_eq!(groups.len(), 1);
+        let group = &groups[0];
+        assert_eq!(group.files.len(), 2);
+        assert_eq!(group.total_waste, 3);
+        assert_eq!(
+            group.recommended_keep_index,
+            recommend_keep_index(&group.files)
+        );
+    }
+
+    #[test]
+    fn inaccessible_or_resized_candidates_cannot_match_readable_files() {
+        let fixture = dirotter_testkit::FixtureTree::sample().expect("fixture");
+        let missing = fixture.root.join("missing").display().to_string();
+        let copy = fixture.root.join("copy");
+        let resized = fixture.root.join("resized");
+        std::fs::write(&copy, &missing).unwrap();
+        std::fs::write(&resized, b"other").unwrap();
+        let candidate = DuplicateSizeCandidate {
+            size: missing.len() as u64,
+            paths: vec![
+                missing,
+                copy.display().to_string(),
+                resized.display().to_string(),
+                fixture.root.join("also-resized").display().to_string(),
+            ],
+        };
+        std::fs::write(&candidate.paths[3], b"other").unwrap();
+        assert!(
+            resolve_duplicates_with_progress(vec![candidate], DupConfig::default(), |_| {})
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_single_download_does_not_make_an_unrelated_archive_safe_to_auto_select() {
+        let files = [
+            build_file_entry(r"D:\Downloads\backup.zip", 10),
+            build_file_entry(r"D:\private\backup.zip", 10),
+        ];
+        assert_eq!(
+            safety_decision_for_group(&files).class,
+            DuplicateSafetyClass::ManualReview
+        );
+    }
+
+    #[test]
+    fn fast_review_includes_personal_files_without_expanding_auto_selection() {
+        let personal = [r"D:\Photos\sunset.jpg", r"D:\Archive\sunset.jpg"];
+        let protected = [
+            r"D:\App\Tool.exe",
+            r"C:\WINDOWS\package.zip",
+            r"D:\Program Files\Tool\assets.png",
+            r"D:\Project\node_modules\tool\readme.md",
+            "D:/env/site-packages/library/docs.pdf",
+        ];
+        let cfg = DupConfig {
+            quick_actionable_only: true,
+            min_candidate_size: 256 * 1024,
+            min_candidate_total_waste: 1,
+            ..Default::default()
+        };
+        let candidates = collect_review_candidates_from_files(
+            personal
+                .into_iter()
+                .chain(protected)
+                .map(|path| (256 * 1024, Arc::from(path))),
+            cfg,
+        );
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].paths, personal);
+        let files = personal.map(|path| build_file_entry(path, 256 * 1024));
+        assert!(!safety_decision_for_group(&files).auto_select_allowed);
+    }
+
+    #[test]
+    fn concurrent_candidates_report_in_order_across_batches() {
+        let fixture = dirotter_testkit::FixtureTree::sample().unwrap();
+        let candidates = (1..=67)
+            .map(|size| {
+                let paths = (0..2)
+                    .map(|copy| {
+                        let path = fixture.root.join(format!("pair-{size}-{copy}"));
+                        let value = if size % 2 == 0 { copy } else { 0 };
+                        std::fs::write(&path, vec![value; size]).unwrap();
+                        path.display().to_string()
+                    })
+                    .collect();
+                DuplicateSizeCandidate {
+                    size: size as u64,
+                    paths,
+                }
+            })
+            .collect();
+        let mut seen = 0;
+        let groups =
+            resolve_duplicates_with_progress(candidates, DupConfig::default(), |progress| {
+                seen += 1;
+                assert_eq!(progress.candidate_groups_processed, seen);
+                assert_eq!(
+                    progress.latest_reclaimable_bytes_found,
+                    if seen % 2 == 1 { seen as u64 } else { 0 }
+                );
+            });
+        assert_eq!(seen, 67);
+        assert_eq!(groups.len(), 34);
+        assert!(groups.iter().all(|g| g.size == 2 * g.id - 1));
+    }
+
+    #[test]
+    fn cancelling_drops_partial_results() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let fixture = dirotter_testkit::FixtureTree::duplicate_file_set().unwrap();
+        let candidates: Vec<_> = [("a", 512 * 1024), ("b", 128 * 1024)]
+            .into_iter()
+            .map(|(name, size)| DuplicateSizeCandidate {
+                size,
+                paths: (1..=2)
+                    .map(|i| {
+                        fixture
+                            .root
+                            .join(format!("set/{name}-{i}.bin"))
+                            .display()
+                            .to_string()
+                    })
+                    .collect(),
+            })
+            .collect();
+        let running = AtomicBool::new(true);
+        let groups = resolve_duplicates_while(
+            candidates,
+            DupConfig::default(),
+            || running.load(Ordering::Relaxed),
+            |progress| {
+                assert_eq!(progress.groups_found, 1);
+                running.store(false, Ordering::Relaxed);
+            },
+        );
+        assert!(!running.load(Ordering::Relaxed));
+        assert!(groups.is_empty());
+    }
+
+    #[test]
+    fn sampling_does_not_replace_exact_comparison_for_large_files() {
+        let fixture = dirotter_testkit::FixtureTree::sample().unwrap();
+        let mut payload = vec![0_u8; 2 * 1024 * 1024];
+        let mut paths = Vec::new();
+        for i in 0..3 {
+            let path = fixture.root.join(format!("file-{i}.bin"));
+            if i == 2 {
+                // Outside the head, middle and tail samples.
+                payload[512 * 1024] = 1;
+            }
+            std::fs::write(&path, &payload).unwrap();
+            paths.push(path.display().to_string());
+        }
+        for (indices, expected) in [(vec![0, 1, 2], 1), (vec![0, 2], 0), (vec![0, 1], 1)] {
+            let candidate = DuplicateSizeCandidate {
+                size: payload.len() as u64,
+                paths: indices
+                    .into_iter()
+                    .map(|i: usize| paths[i].clone())
+                    .collect(),
+            };
+            let groups =
+                resolve_duplicates_with_progress(vec![candidate], DupConfig::default(), |_| {});
+            assert_eq!(groups.len(), expected);
+            assert!(groups.iter().all(|group| group.files.len() == 2));
+        }
     }
 
     #[test]
@@ -1067,7 +1344,13 @@ mod tests {
         std::fs::write(&right, right_bytes).expect("write right");
 
         assert!(
-            !files_are_identical(&left, &right).expect("compare files"),
+            !files_are_identical(
+                &mut File::open(&left).unwrap(),
+                &mut File::open(&right).unwrap(),
+                256 * 1024,
+                &|| true
+            )
+            .expect("compare files"),
             "different files should not compare as identical"
         );
     }

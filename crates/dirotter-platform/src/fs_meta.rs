@@ -50,6 +50,69 @@ pub fn is_reparse_point(path: &str) -> Result<bool, PlatformError> {
     }
 }
 
+#[cfg(windows)]
+fn identity_by_handle(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+) -> std::io::Result<FileIdentity> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // Both callers own the live file handle throughout this query.
+    if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(FileIdentity {
+        dev: info.dwVolumeSerialNumber as u64,
+        inode: ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
+    })
+}
+
+/// Read identity and attributes from the same handle used to compare file data.
+pub fn open_regular_file(
+    path: &std::path::Path,
+) -> std::io::Result<(std::fs::File, std::fs::Metadata, FileIdentity)> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL);
+    }
+    #[cfg(not(windows))]
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    #[cfg(windows)]
+    let identity = {
+        use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        identity_by_handle(file.as_raw_handle())?
+    };
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        FileIdentity {
+            dev: meta.dev(),
+            inode: meta.ino(),
+        }
+    };
+    #[cfg(not(any(unix, windows)))]
+    let identity = Err(std::io::Error::from(std::io::ErrorKind::Unsupported))?;
+    Ok((file, meta, identity))
+}
+
 pub fn stable_file_identity(path: &str) -> Result<FileIdentity, PlatformError> {
     #[cfg(unix)]
     {
@@ -67,9 +130,8 @@ pub fn stable_file_identity(path: &str) -> Result<FileIdentity, PlatformError> {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::Storage::FileSystem::{
-            CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-            FILE_SHARE_WRITE, OPEN_EXISTING,
+            CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
         };
 
         let wide_path = OsStr::new(path)
@@ -94,25 +156,12 @@ pub fn stable_file_identity(path: &str) -> Result<FileIdentity, PlatformError> {
             return Err(PlatformError::new(map_io_error(&err), err.to_string()));
         }
 
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
-        let close_result = unsafe { CloseHandle(handle) };
-
-        if ok == 0 {
+        let identity = identity_by_handle(handle);
+        if unsafe { CloseHandle(handle) } == 0 {
             let err = std::io::Error::last_os_error();
             return Err(PlatformError::new(map_io_error(&err), err.to_string()));
         }
-
-        if close_result == 0 {
-            let err = std::io::Error::last_os_error();
-            return Err(PlatformError::new(map_io_error(&err), err.to_string()));
-        }
-
-        let index = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
-        Ok(FileIdentity {
-            dev: info.dwVolumeSerialNumber as u64,
-            inode: index,
-        })
+        identity.map_err(|err| PlatformError::new(map_io_error(&err), err.to_string()))
     }
     #[cfg(not(any(unix, target_os = "windows")))]
     {

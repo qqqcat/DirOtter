@@ -1,16 +1,28 @@
 use super::*;
 
 pub(super) fn ui_current_scan(app: &mut DirOtterNativeApp, ui: &mut egui::Ui) {
-    page_header(
-            ui,
-            app.t("DirOtter 工作台", "DirOtter Workspace"),
-            app.t("实时扫描", "Live Scan"),
-            app.t(
-                "这里展示的是“扫描中已发现的最大项”，不是最终结果。内部性能指标已移到诊断页。",
-                "This page shows the largest items discovered so far, not the final result. Internal performance counters have been moved to Diagnostics.",
-            ),
-        );
-    ui.add_space(8.0);
+    if app.scan_active() {
+        ui.heading(app.t("实时扫描", "Live Scan"));
+    } else {
+        ui.horizontal(|ui| {
+            ui.heading(app.t("扫描结果", "Scan results"));
+            if app.cleanup.analysis.is_some() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if sized_primary_button(ui, 180., app.t("清理中心", "Cleanup center")).clicked()
+                    {
+                        app.navigate_to(Page::Cleanup);
+                    }
+                });
+            }
+        });
+        if app.scan_result_source.is_none() {
+            if sized_primary_button(ui, 210., app.t("磁盘概览", "Drive Overview")).clicked() {
+                app.navigate_to(Page::Dashboard);
+            }
+            return;
+        }
+    }
+    ui.add_space(8.);
     if app.scan_finalizing() {
         tone_banner(
                 ui,
@@ -63,18 +75,27 @@ pub(super) fn ui_current_scan(app: &mut DirOtterNativeApp, ui: &mut egui::Ui) {
     });
 
     ui.add_space(12.0);
+    app.scroll_to_rankings_if_requested(ui);
     let ranked_dirs = app.current_ranked_dirs(12);
     let (live_files_title, live_files_subtitle, ranked_files) =
         app.contextual_ranked_files_panel(12);
-    let live_folders_title = app
-        .t("当前最大的文件夹", "Largest Folders Found So Far")
-        .to_string();
-    let live_folders_subtitle = app
-        .t(
-            "扫描还未结束时，这里会持续更新。",
-            "This keeps updating until the scan finishes.",
+    let (live_folders_title, live_folders_subtitle) = if app.scan_active() {
+        (
+            app.t("当前最大的文件夹", "Largest Folders Found So Far"),
+            app.t(
+                "扫描还未结束时，这里会持续更新。",
+                "This keeps updating until the scan finishes.",
+            ),
         )
-        .to_string();
+    } else {
+        (
+            app.t("最大文件夹", "Largest Folders"),
+            app.t(
+                "优先看哪些目录占空间最多。",
+                "Start with the folders consuming the most space.",
+            ),
+        )
+    };
     let live_folders_empty_body = app
         .t(
             "开始扫描后会显示占用空间最多的目录。",
@@ -90,13 +111,12 @@ pub(super) fn ui_current_scan(app: &mut DirOtterNativeApp, ui: &mut egui::Ui) {
     ui.columns(2, |columns| {
         render_ranked_size_list(
             &mut columns[0],
-            &live_folders_title,
-            &live_folders_subtitle,
+            live_folders_title,
+            live_folders_subtitle,
             &live_folders_empty_body,
             &ranked_dirs,
-            app.summary.bytes_observed,
-            &mut app.selection,
-            &mut app.execution_report,
+            app,
+            NodeKind::Dir,
         );
         render_ranked_size_list(
             &mut columns[1],
@@ -104,9 +124,8 @@ pub(super) fn ui_current_scan(app: &mut DirOtterNativeApp, ui: &mut egui::Ui) {
             &live_files_subtitle,
             &live_files_empty_body,
             &ranked_files,
-            app.summary.bytes_observed,
-            &mut app.selection,
-            &mut app.execution_report,
+            app,
+            NodeKind::File,
         );
     });
 

@@ -1,15 +1,6 @@
 use super::*;
 
 pub(super) fn ui_dashboard(app: &mut DirOtterNativeApp, ui: &mut egui::Ui) {
-    page_header(
-            ui,
-            app.t("DirOtter 工作台", "DirOtter Workspace"),
-            app.t("磁盘概览", "Drive Overview"),
-            app.t(
-                "先看结论和动作，再进入扫描设置，以及最大的文件夹和文件。",
-                "Start with the conclusion and action, then move into scan setup and the largest folders and files.",
-            ),
-        );
     let ranked_dirs = app.current_ranked_dirs(10);
     let (items_title, items_subtitle, ranked_items) = app.contextual_ranked_files_panel(10);
     let folders_title = app.t("最大文件夹", "Largest Folders").to_string();
@@ -39,8 +30,15 @@ pub(super) fn ui_dashboard(app: &mut DirOtterNativeApp, ui: &mut egui::Ui) {
     ui.add_space(14.0);
     render_overview_metrics_strip(app, ui);
     ui.add_space(18.0);
-    render_scan_target_card(app, ui);
-    ui.add_space(18.0);
+
+    if app.scan_result_source.is_none()
+        && !app.scan_active()
+        && ranked_dirs.is_empty()
+        && ranked_items.is_empty()
+    {
+        return;
+    }
+    app.scroll_to_rankings_if_requested(ui);
     let wide_layout = ui.available_width() >= 740.0;
     if wide_layout {
         let gap = 20.0;
@@ -48,6 +46,7 @@ pub(super) fn ui_dashboard(app: &mut DirOtterNativeApp, ui: &mut egui::Ui) {
         let left_width = (total - gap) / 2.0;
         let right_width = total - gap - left_width;
         ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.;
             ui.allocate_ui_with_layout(
                 egui::vec2(left_width, 0.0),
                 egui::Layout::top_down(egui::Align::Min),
@@ -58,9 +57,8 @@ pub(super) fn ui_dashboard(app: &mut DirOtterNativeApp, ui: &mut egui::Ui) {
                         &folders_subtitle,
                         &folders_empty_body,
                         &ranked_dirs,
-                        app.summary.bytes_observed,
-                        &mut app.selection,
-                        &mut app.execution_report,
+                        app,
+                        NodeKind::Dir,
                     );
                 },
             );
@@ -75,9 +73,8 @@ pub(super) fn ui_dashboard(app: &mut DirOtterNativeApp, ui: &mut egui::Ui) {
                         &items_subtitle,
                         &items_empty_body,
                         &ranked_items,
-                        app.summary.bytes_observed,
-                        &mut app.selection,
-                        &mut app.execution_report,
+                        app,
+                        NodeKind::File,
                     );
                 },
             );
@@ -89,9 +86,8 @@ pub(super) fn ui_dashboard(app: &mut DirOtterNativeApp, ui: &mut egui::Ui) {
             &folders_subtitle,
             &folders_empty_body,
             &ranked_dirs,
-            app.summary.bytes_observed,
-            &mut app.selection,
-            &mut app.execution_report,
+            app,
+            NodeKind::Dir,
         );
         ui.add_space(18.0);
         render_ranked_size_list(
@@ -100,242 +96,72 @@ pub(super) fn ui_dashboard(app: &mut DirOtterNativeApp, ui: &mut egui::Ui) {
             &items_subtitle,
             &items_empty_body,
             &ranked_items,
-            app.summary.bytes_observed,
-            &mut app.selection,
-            &mut app.execution_report,
+            app,
+            NodeKind::File,
         );
     }
 }
 
 pub(super) fn render_overview_hero(app: &mut DirOtterNativeApp, ui: &mut egui::Ui) {
-    let analysis = app.cleanup.analysis.as_ref();
-    let reclaimable = analysis.map(|a| a.reclaimable_bytes).unwrap_or(0);
-    let quick_clean = analysis.map(|a| a.quick_clean_bytes).unwrap_or(0);
-    let has_items = analysis.is_some_and(|analysis| !analysis.items.is_empty());
-    let default_category =
-        analysis.and_then(|analysis| analysis.categories.first().map(|entry| entry.category));
-    let top_categories: Vec<_> = analysis
-        .map(|analysis| {
-            analysis
-                .categories
-                .iter()
-                .filter(|category| category.reclaimable_bytes > 0)
-                .take(3)
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let boost_action = app.recommended_boost_action();
-    let boost_title = app.t("一键提速", "One-Tap Boost").to_string();
-    let boost_body = match boost_action {
-            BoostAction::QuickCacheCleanup => format!(
-                "{} {}。",
-                app.t(
-                    "当前最安全、最直接的一键提速动作是清理缓存，预计可先释放",
-                    "The safest and most direct one-tap boost right now is cache cleanup, with about",
-                ),
-                format_bytes(quick_clean)
-            ),
-            BoostAction::StartScan => app
-                .t(
-                    "先完成一次扫描，DirOtter 才能识别安全缓存和真正值得处理的大文件。",
-                    "Run a scan first so DirOtter can identify safe cache and the largest cleanup targets.",
-                )
-                .to_string(),
-            BoostAction::ReviewSuggestions => app
-                .t(
-                    "已经找到可疑似拖慢系统的占用点，但它们还需要你确认后再执行。",
-                    "Potential system-slowing storage targets were found, but they still need your confirmation before execution.",
-                )
-                .to_string(),
-            BoostAction::NoImmediateAction => app
-                .t(
-                    "当前没有明确的安全一键提速项，通常从最大的文件夹和文件开始最有效。",
-                    "No safe one-tap boost stands out right now. Starting from the largest folders and files is usually the most effective next step.",
-                )
-                .to_string(),
-        };
-    let boost_button = match boost_action {
-        BoostAction::QuickCacheCleanup => app.t("一键提速（推荐）", "Boost Now (Recommended)"),
-        BoostAction::StartScan => app.t("开始提速扫描", "Start Boost Scan"),
-        BoostAction::ReviewSuggestions => app.t("查看提速建议", "Review Boost Suggestions"),
-        BoostAction::NoImmediateAction => app.t("查看最大占用", "Review Largest Items"),
-    }
-    .to_string();
-    let review_suggestions_button = app.t("查看建议详情", "Review Suggestions").to_string();
-    let action_enabled = !app.scan_active() && !app.delete_active();
-    let action_returns_to_dashboard = matches!(boost_action, BoostAction::NoImmediateAction);
-    let hero_value_size = if reclaimable > 0 || app.summary.bytes_observed > 0 {
-        36.0
-    } else {
-        26.0
+    let Some(analysis) = app.cleanup.analysis.as_ref() else {
+        return;
     };
-    let hero_label = if reclaimable > 0 {
-        app.t("清理建议", "Cleanup Suggestions")
-    } else if app.summary.bytes_observed > 0 {
-        app.t("磁盘概览", "Drive Overview")
-    } else {
-        app.t("准备开始一次目录巡检", "Ready for a New Pass")
-    };
-    let hero_value = if reclaimable > 0 {
-        format_bytes(reclaimable)
-    } else if app.summary.bytes_observed > 0 {
-        format_bytes(app.summary.bytes_observed)
-    } else {
-        app.t("先选一个盘符开始扫描。", "Pick a drive to begin scanning.")
-            .to_string()
-    };
-    let hero_body = if reclaimable > 0 {
-        app.t(
-            "只统计通过规则筛选后的建议项，先告诉你哪里最值得处理。",
-            "Only counts rule-based suggestions so the next action is obvious.",
-        )
-    } else if app.summary.bytes_observed > 0 {
-        app.t(
-                "如果当前还没有明确建议，就先从最大文件夹和最大文件开始处理。",
-                "If there is no clear cleanup suggestion yet, start from the largest folders and files.",
-            )
-    } else {
-        app.t(
-            "从盘符按钮直接开始，或先调整根目录和扫描模式。",
-            "Start from a drive button, or adjust the root path and scan mode first.",
-        )
-    };
-    let current_scope = if app.result_root().trim().is_empty() {
-        app.t("未设置", "Not set").to_string()
-    } else {
-        truncate_middle(app.result_root(), 44)
-    };
-    let scope_mode_title = app.t("当前范围与模式", "Current Scope & Mode").to_string();
-    let root_label = app.t("根目录", "Root path").to_string();
-    let root_subtitle = app.t("当前扫描目标", "Current scope").to_string();
-    let mode_label = app.t("当前模式", "Current Mode").to_string();
-    let mode_title = app.scan_mode_title(app.scan_mode).to_string();
-    let mode_description = app.scan_mode_description(app.scan_mode).to_string();
-    let no_suggestions_title = app.t("还没有建议项", "No Suggestions Yet").to_string();
-    let no_suggestions_body = app
-        .t(
-            "继续完成一次扫描，或直接看下方的最大文件夹和最大文件。",
-            "Finish a scan or move straight to the largest folders and files below.",
-        )
-        .to_string();
-    let top_sources_label = app.t("主要来源", "Top Sources").to_string();
-    let top_source_rows: Vec<_> = top_categories
-        .iter()
-        .map(|category| {
-            (
-                app.cleanup_category_color(category.category),
-                app.cleanup_category_label(category.category).to_string(),
-                format_bytes(category.reclaimable_bytes),
-            )
-        })
-        .collect();
-    dashboard_panel(ui, |ui| {
-        dashboard_split(
-            ui,
-            320.0,
-            20.0,
-            |ui| {
-                ui.label(
-                    egui::RichText::new(&boost_title)
-                        .text_style(egui::TextStyle::Small)
-                        .color(river_teal()),
-                );
-                ui.add_space(8.0);
-                ui.label(egui::RichText::new(&boost_button).size(28.0).strong());
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(&boost_body)
-                        .text_style(egui::TextStyle::Small)
-                        .color(ui.visuals().weak_text_color()),
-                );
-                ui.add_space(12.0);
-                ui.horizontal_wrapped(|ui| {
+    let quick = analysis.quick_clean_bytes;
+    let review = analysis.reclaimable_bytes.saturating_sub(quick);
+    let has_items = !analysis.items.is_empty();
+    surface_frame(ui)
+        .inner_margin(egui::Margin::symmetric(20., 16.))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.strong(app.t("扫描结果", "Scan results"));
+                ui.label(truncate_middle(app.result_root(), 52))
+                    .on_hover_text(app.result_root());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .add_enabled_ui(action_enabled, |ui| {
-                            sized_primary_button(ui, 220.0, &boost_button)
-                        })
-                        .inner
+                        .link(app.t("查看最大占用", "Review Largest Items"))
                         .clicked()
                     {
-                        if action_returns_to_dashboard {
-                            app.page = Page::Dashboard;
-                        }
-                        app.execute_recommended_boost();
-                    }
-
-                    if ui
-                        .add_enabled_ui(has_items, |ui| {
-                            sized_button(ui, 180.0, &review_suggestions_button)
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        app.cleanup.detail_category = default_category;
+                        app.focus_largest_items();
                     }
                 });
-            },
-            |ui| {
-                ui.label(
-                    egui::RichText::new(hero_label)
-                        .text_style(egui::TextStyle::Small)
-                        .color(river_teal()),
+            });
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                compact_stat_chip(
+                    ui,
+                    app.t("可直接清理", "Ready to clean"),
+                    &format_bytes(quick),
                 );
-                ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new(hero_value)
-                        .size(hero_value_size)
-                        .strong(),
+                ui.add_space(18.);
+                compact_stat_chip(
+                    ui,
+                    app.t("需人工检查", "Review manually"),
+                    &format_bytes(review),
                 );
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(hero_body)
-                        .text_style(egui::TextStyle::Small)
-                        .color(ui.visuals().weak_text_color()),
-                );
-            },
-        );
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(14.0);
-        dashboard_split(
-            ui,
-            320.0,
-            20.0,
-            |ui| {
-                ui.label(egui::RichText::new(&scope_mode_title).strong());
-                ui.add_space(6.0);
-                stat_row(ui, &root_label, &current_scope, &root_subtitle);
-                ui.add_space(8.0);
-                stat_row(ui, &mode_label, &mode_title, &mode_description);
-            },
-            |ui| {
-                if top_source_rows.is_empty() {
-                    empty_state_panel(ui, &no_suggestions_title, &no_suggestions_body);
-                } else {
-                    ui.label(
-                        egui::RichText::new(&top_sources_label)
-                            .text_style(egui::TextStyle::Small)
-                            .color(ui.visuals().weak_text_color()),
-                    );
-                    ui.add_space(6.0);
-                    for (color, label, value) in &top_source_rows {
-                        ui.horizontal(|ui| {
-                            ui.colored_label(*color, "●");
-                            ui.label(egui::RichText::new(label).strong());
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(egui::RichText::new(value).strong());
-                                },
-                            );
-                        });
-                        ui.add_space(6.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if has_items
+                        && sized_button(ui, 160., app.t("清理中心", "Cleanup center")).clicked()
+                    {
+                        app.navigate_to(Page::Cleanup);
                     }
-                }
-            },
-        );
-    });
+                    if quick > 0
+                        && ui
+                            .add_enabled_ui(!app.delete_active(), |ui| {
+                                sized_primary_button(
+                                    ui,
+                                    174.,
+                                    app.t("一键清理缓存", "Quick Cache Cleanup"),
+                                )
+                            })
+                            .inner
+                            .clicked()
+                    {
+                        app.execute_recommended_boost();
+                    }
+                });
+            });
+        });
 }
 
 pub(super) fn render_live_overview_hero(app: &mut DirOtterNativeApp, ui: &mut egui::Ui) {
@@ -495,7 +321,7 @@ pub(super) fn render_overview_metrics_strip(app: &DirOtterNativeApp, ui: &mut eg
             ),
         ]
     };
-    if ui.available_width() >= 980.0 {
+    if ui.available_width() >= 760.0 {
         dashboard_metric_row(ui, &cards);
     } else if ui.available_width() >= 620.0 {
         dashboard_metric_row(ui, &cards[..2]);
@@ -510,211 +336,72 @@ pub(super) fn render_overview_metrics_strip(app: &DirOtterNativeApp, ui: &mut eg
 }
 
 pub(super) fn render_scan_target_card(app: &mut DirOtterNativeApp, ui: &mut egui::Ui) {
-    dashboard_panel(ui, |ui| {
-        ui.label(
-            egui::RichText::new(app.t("开始扫描", "Start Scan"))
-                .text_style(egui::TextStyle::Name("title".into())),
-        );
-        ui.add_space(4.0);
-        ui.label(
-                egui::RichText::new(app.t(
-                    "扫描负责查找磁盘占用；内存释放请使用右侧快速操作中的独立入口。",
-                    "Scanning finds storage hotspots. Use the separate memory action in Quick Actions for memory release.",
-                ))
-                    .text_style(egui::TextStyle::Small)
-                    .color(ui.visuals().weak_text_color()),
-            );
-        ui.add_space(12.0);
-        if ui
-            .add_enabled_ui(!app.scan_active() && !app.delete_active(), |ui| {
-                sized_primary_button(
-                    ui,
-                    ui.available_width(),
-                    if app.scan_active() {
-                        app.t("扫描进行中", "Scanning")
-                    } else {
-                        app.t("开始扫描", "Start Scan")
-                    },
-                )
-            })
-            .inner
-            .on_hover_text(app.t(
-                "扫描进行中时请使用右上角的停止按钮。",
-                "Use the top-right stop button while a scan is running.",
-            ))
-            .clicked()
-        {
-            app.start_scan();
-        }
-
-        ui.add_space(12.0);
-        ui.separator();
-        ui.add_space(12.0);
-        ui.label(egui::RichText::new(app.t("扫描设置", "Scan Setup")).strong());
-        ui.label(
-                egui::RichText::new(app.t(
-                    "如果需要更细粒度地排查空间占用，再手动调整盘符、目录和扫描模式。",
-                    "Adjust the drive, folder, and scan mode only when you need a more targeted storage investigation.",
-                ))
-                .text_style(egui::TextStyle::Small)
-                .color(ui.visuals().weak_text_color()),
-            );
-        ui.add_space(12.0);
-        ui.label(egui::RichText::new(app.t("快速盘符", "Quick Drives")).strong());
-        ui.label(
-                egui::RichText::new(app.t(
-                    "优先点击盘符直接开始；只有要扫子目录时再手动输入。",
-                    "Start with a drive button first. Only type a manual path when you need a subfolder.",
-                ))
-                .text_style(egui::TextStyle::Small)
-                .color(ui.visuals().weak_text_color()),
-            );
-        ui.add_space(8.0);
-        if app.available_volumes.is_empty() {
-            empty_state_panel(
-                ui,
-                app.t("没有检测到卷", "No Volumes Detected"),
-                app.t(
-                    "仍可手动输入任意目录作为扫描目标。",
-                    "You can still enter any folder manually as the scan target.",
-                ),
-            );
-        } else {
-            let volumes = app.available_volumes.clone();
-            ui.horizontal_wrapped(|ui| {
-                for volume in volumes {
-                    let used = volume.total_bytes.saturating_sub(volume.available_bytes);
-                    let selected = app.root_input == volume.mount_point;
-                    let label = format!(
-                        "{}  {} / {}",
-                        short_volume_label(&volume),
-                        format_bytes(used),
-                        format_bytes(volume.total_bytes)
-                    );
-                    let response = ui
-                        .add_enabled_ui(!app.scan_active() && !app.delete_active(), |ui| {
-                            sized_selectable(ui, 156.0, selected, &label)
-                        })
-                        .inner
-                        .on_hover_text(format!(
-                            "{}\n{} {}\n{} {}",
-                            volume.name,
-                            app.t("已用", "Used"),
-                            format_bytes(used),
-                            app.t("总量", "Total"),
-                            format_bytes(volume.total_bytes)
-                        ));
-                    if response.clicked() {
-                        app.start_scan_for_root(volume.mount_point.clone());
-                    }
-                }
-            });
-        }
-
-        ui.add_space(14.0);
-        ui.label(egui::RichText::new(app.t("手动目录（可选）", "Manual path (optional)")).strong());
-        ui.add_space(6.0);
-        let root_hint = app
-            .t("例如 D:\\Projects", "For example D:\\Projects")
-            .to_string();
-        ui.add_sized(
-            [ui.available_width().min(420.0), CONTROL_HEIGHT],
-            egui::TextEdit::singleline(&mut app.root_input)
-                .desired_width(420.0)
-                .hint_text(root_hint),
-        );
-
-        ui.add_space(14.0);
-        ui.label(egui::RichText::new(app.t("扫描策略", "Scan Strategy")).strong());
-        ui.label(
-            egui::RichText::new(app.t(
-                "默认策略足够日常清理；只有超大目录、外置盘或压力测试时再展开高级节奏。",
-                "Default strategy is enough for normal cleanup. Open advanced pacing only for huge folders, external drives, or stress testing.",
-            ))
-            .text_style(egui::TextStyle::Small)
-            .color(ui.visuals().weak_text_color()),
-        );
-        ui.add_space(8.0);
-        ui.add_enabled_ui(!app.scan_active(), |ui| {
-            let recommended = ScanMode::Quick;
-            let response = sized_selectable(
-                ui,
-                220.0,
-                app.scan_mode == recommended,
-                app.scan_mode_title(recommended),
-            )
-            .on_hover_text(app.scan_mode_description(recommended));
-            if response.clicked() {
-                app.set_scan_mode(recommended);
-            }
-
-            ui.add_space(6.0);
-            egui::CollapsingHeader::new(app.t("高级扫描节奏", "Advanced scan pacing"))
-                .default_open(app.scan_mode != ScanMode::Quick)
-                .show(ui, |ui| {
+    surface_frame(ui)
+        .inner_margin(egui::Margin::symmetric(20., 18.))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.add_enabled_ui(!app.delete_active(), |ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        egui::RichText::new(app.scan_mode_note())
-                            .text_style(egui::TextStyle::Small)
-                            .color(ui.visuals().weak_text_color()),
+                        egui::RichText::new(app.t("扫描设置", "Scan Setup"))
+                            .size(18.)
+                            .strong(),
                     );
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        for mode in [ScanMode::Deep, ScanMode::LargeDisk] {
-                            let response = sized_selectable(
-                                ui,
-                                190.0,
-                                app.scan_mode == mode,
-                                app.scan_mode_title(mode),
-                            )
-                            .on_hover_text(app.scan_mode_description(mode));
-                            if response.clicked() {
-                                app.set_scan_mode(mode);
-                            }
+                    ui.add_space(8.);
+                    for volume in &app.available_volumes {
+                        let selected = app.root_input.eq_ignore_ascii_case(&volume.mount_point);
+                        let name = short_volume_label(volume);
+                        let label = format!("{}   {}", name, format_bytes(volume.total_bytes));
+                        if sized_selectable(ui, 132., selected, &label)
+                            .on_hover_text(format!(
+                                "{}   {} {}",
+                                volume.name,
+                                app.t("磁盘可用", "Free"),
+                                format_bytes(volume.available_bytes)
+                            ))
+                            .clicked()
+                        {
+                            app.root_input.clone_from(&volume.mount_point);
+                        }
+                    }
+                });
+                ui.add_space(4.);
+                let hint = app.t("例如 D:\\Projects", "For example D:\\Projects");
+                ui.horizontal(|ui| {
+                    ui.strong(app.t("根目录", "Root path"));
+                    let width = ui.available_width();
+                    ui.add_sized(
+                        [width, CONTROL_HEIGHT],
+                        egui::TextEdit::singleline(&mut app.root_input)
+                            .hint_text(hint)
+                            .desired_width(width),
+                    );
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let w = ((ui.available_width() - 220.) / 3.).min(180.);
+                    for mode in [ScanMode::Quick, ScanMode::Deep, ScanMode::LargeDisk] {
+                        if sized_selectable(ui, w, app.scan_mode == mode, app.scan_mode_title(mode))
+                            .on_hover_text(app.scan_mode_note())
+                            .clicked()
+                        {
+                            app.set_scan_mode(mode);
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled_ui(!app.root_input.trim().is_empty(), |ui| {
+                                sized_primary_button(ui, 166., app.t("开始扫描", "Start Scan"))
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            app.start_scan_for_root(app.root_input.trim().to_owned());
                         }
                     });
                 });
-        });
-        ui.add_space(10.0);
-        tone_banner(
-            ui,
-            app.scan_mode_title(app.scan_mode),
-            app.scan_mode_description(app.scan_mode),
-        );
-
-        if let Some((used, free, _)) = app.volume_numbers() {
-            ui.add_space(12.0);
-            ui.separator();
-            ui.add_space(10.0);
-            ui.horizontal_wrapped(|ui| {
-                compact_stat_chip(ui, app.t("磁盘已用", "Used"), &format_bytes(used));
-                compact_stat_chip(ui, app.t("磁盘可用", "Free"), &format_bytes(free));
-                if let Some(ratio) = app.scanned_coverage_ratio() {
-                    compact_stat_chip(
-                        ui,
-                        app.t("扫描覆盖率", "Coverage"),
-                        &format!("{:.0}%", ratio * 100.0),
-                    );
-                }
-                compact_stat_chip(
-                    ui,
-                    app.t("文件", "Files"),
-                    &format_count(app.summary.scanned_files),
-                );
+                ui.small(app.scan_mode_description(app.scan_mode));
             });
-        }
-
-        ui.add_space(14.0);
-        let scan_only_response = ui
-            .add_enabled_ui(!app.scan_active() && !app.delete_active(), |ui| {
-                sized_button(ui, ui.available_width(), app.t("仅执行扫描", "Scan Only"))
-            })
-            .inner
-            .on_hover_text(app.t(
-                "按当前路径和模式直接开始扫描。",
-                "Start a scan directly with the current path and mode.",
-            ));
-        if scan_only_response.clicked() {
-            app.start_scan();
-        }
-    });
+        });
+    ui.add_space(6.);
 }

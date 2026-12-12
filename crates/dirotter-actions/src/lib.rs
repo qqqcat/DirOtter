@@ -15,6 +15,7 @@ pub use cache_cleanup::is_internal_cleanup_name;
 pub struct DeletionItem {
     pub path: String,
     pub size: u64,
+    pub file_only: bool,
     pub risk: RiskLevel,
 }
 
@@ -58,6 +59,8 @@ pub struct ExecutionResultItem {
     /// (Path, is_directory, file_bytes) for entries removed from a partially cleaned cache.
     pub removed_paths: Vec<(String, bool, u64)>,
     pub removed_bytes: u64,
+    /// Only regular cache files whose metadata was verified before deletion.
+    pub failed_files: Vec<(String, u64)>,
     pub success: bool,
     pub message: String,
     pub failure_kind: Option<ActionFailureKind>,
@@ -74,6 +77,14 @@ pub struct ExecutionProgress {
     pub succeeded: usize,
     pub failed: usize,
     pub item: ExecutionResultItem,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FileProgress<'a> {
+    pub path: &'a str,
+    pub processed_files: usize,
+    pub failed_files: usize,
+    pub removed_bytes: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -171,7 +182,12 @@ pub fn build_deletion_plan_with_origin(
             });
         }
 
-        out.push(DeletionItem { path, size, risk });
+        out.push(DeletionItem {
+            path,
+            size,
+            risk,
+            file_only: selection_origin == SelectionOrigin::Duplicates,
+        });
     }
     DeletionPlan {
         files: out,
@@ -187,7 +203,14 @@ pub fn build_deletion_plan_with_origin(
 }
 
 pub fn execute_plan_simulated(plan: &DeletionPlan, mode: ExecutionMode) -> ExecutionReport {
-    execute_internal(plan, mode, true, ExecutionConfig::default(), None)
+    execute_internal(
+        plan,
+        mode,
+        true,
+        ExecutionConfig::default(),
+        None,
+        &mut |_| {},
+    )
 }
 
 pub fn execute_plan(plan: &DeletionPlan, mode: ExecutionMode) -> ExecutionReport {
@@ -197,17 +220,28 @@ pub fn execute_plan(plan: &DeletionPlan, mode: ExecutionMode) -> ExecutionReport
 pub fn execute_plan_with_progress<F>(
     plan: &DeletionPlan,
     mode: ExecutionMode,
-    mut on_progress: F,
+    on_progress: F,
 ) -> ExecutionReport
 where
     F: FnMut(ExecutionProgress),
 {
+    execute_plan_with_file_progress(plan, mode, on_progress, |_| {})
+}
+
+/// Reports each attempted regular cache file, cumulatively across all selected roots.
+pub fn execute_plan_with_file_progress(
+    plan: &DeletionPlan,
+    mode: ExecutionMode,
+    mut on_progress: impl FnMut(ExecutionProgress),
+    mut on_file: impl FnMut(FileProgress<'_>),
+) -> ExecutionReport {
     execute_internal(
         plan,
         mode,
         false,
         ExecutionConfig::default(),
         Some(&mut on_progress),
+        &mut on_file,
     )
 }
 
@@ -216,7 +250,7 @@ pub fn execute_plan_with_config(
     mode: ExecutionMode,
     config: ExecutionConfig,
 ) -> ExecutionReport {
-    execute_internal(plan, mode, false, config, None)
+    execute_internal(plan, mode, false, config, None, &mut |_| {})
 }
 
 fn execute_internal(
@@ -225,18 +259,18 @@ fn execute_internal(
     simulated: bool,
     config: ExecutionConfig,
     mut on_progress: Option<&mut dyn FnMut(ExecutionProgress)>,
+    on_file: &mut dyn FnMut(FileProgress<'_>),
 ) -> ExecutionReport {
     let mut items = Vec::with_capacity(plan.files.len());
     let mut succeeded = 0usize;
     let mut failed = 0usize;
     let mut staged_paths = Vec::new();
+    let mut file_progress = cache_cleanup::Progress::new(on_file);
 
     for file in &plan.files {
         let mut removed = cache_cleanup::Removed::default();
-        let dry_run_check =
-            validate_deletion_target(Path::new(&file.path), file.risk, mode, true).err();
-        let validation =
-            validate_deletion_target(Path::new(&file.path), file.risk, mode, simulated);
+        let dry_run_check = validate_deletion_target(file, mode, true).err();
+        let validation = validate_deletion_target(file, mode, simulated);
 
         let (
             success,
@@ -273,7 +307,7 @@ fn execute_internal(
                 } else if plan.selection_origin == SelectionOrigin::CacheCleanup
                     && mode != ExecutionMode::RecycleBin
                 {
-                    cache_cleanup::execute(&file.path, mode, simulated, &mut removed)
+                    cache_cleanup::execute(file, mode, simulated, &mut removed, &mut file_progress)
                 } else if simulated {
                     (
                         true,
@@ -322,6 +356,7 @@ fn execute_internal(
             path: file.path.clone(),
             removed_paths: removed.paths,
             removed_bytes: removed.bytes,
+            failed_files: removed.failures,
             success,
             message,
             failure_kind,
@@ -341,6 +376,16 @@ fn execute_internal(
                 item,
             });
         }
+    }
+
+    if let Err(error) = file_progress.finish() {
+        // File outcomes are already recorded. Leave the marker for startup recovery.
+        telemetry::record_action_audit(
+            serde_json::json!({
+                "kind": "cache_stage_finish", "success": false, "message": error.to_string()
+            })
+            .to_string(),
+        );
     }
 
     if !simulated && mode == ExecutionMode::FastPurge && !staged_paths.is_empty() {
@@ -431,16 +476,23 @@ fn execute_with_retry(
 }
 
 fn validate_deletion_target(
-    path: &Path,
-    risk: RiskLevel,
+    file: &DeletionItem,
     mode: ExecutionMode,
     simulated: bool,
 ) -> Result<TargetMeta, ActionFailureKind> {
+    let path = Path::new(&file.path);
     let protected_reason = ((mode == ExecutionMode::Permanent || mode == ExecutionMode::FastPurge)
-        && risk == RiskLevel::High)
+        && file.risk == RiskLevel::High)
         .then_some(ActionFailureKind::Protected);
 
     let meta = std::fs::metadata(path).map_err(|e| map_io_error(&e))?;
+    if file.file_only
+        && (!meta.is_file()
+            || meta.len() != file.size
+            || dirotter_platform::is_reparse_point(&file.path).map_err(map_platform_error)?)
+    {
+        return Err(ActionFailureKind::PrecheckMismatch);
+    }
     if !(meta.is_file() || meta.is_dir()) {
         return Err(ActionFailureKind::UnsupportedType);
     }
@@ -552,7 +604,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("dirotter-actions-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&root);
         let low = root.join("a.txt").display().to_string();
-        std::fs::write(&low, b"x").expect("seed file");
+        std::fs::write(&low, b"0123456789").expect("seed file");
 
         let plan = build_deletion_plan_with_origin(
             vec![
@@ -565,6 +617,7 @@ mod tests {
         assert_eq!(plan.high_risk_count, 1);
         assert_eq!(plan.protected_count, 1);
         assert_eq!(plan.selection_origin, SelectionOrigin::Duplicates);
+        assert!(plan.files.iter().all(|item| item.file_only));
         assert_eq!(plan.file_count + plan.dir_count, plan.files.len());
 
         let report = execute_plan_simulated(&plan, ExecutionMode::Permanent);

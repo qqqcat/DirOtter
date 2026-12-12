@@ -34,9 +34,9 @@ pub(super) struct DeleteConfirmViewModel {
 }
 
 pub(super) struct CleanupDeleteConfirmViewModel {
-    pub intro: &'static str,
     pub task_value: String,
     pub task_hint: &'static str,
+    pub intro: &'static str,
     pub item_count_value: String,
     pub item_count_hint: &'static str,
     pub estimated_reclaim_value: String,
@@ -305,96 +305,6 @@ impl DirOtterNativeApp {
             .unwrap_or_default()
     }
 
-    pub(super) fn ranked_items_in_scope(
-        &self,
-        scope_path: &str,
-        limit: usize,
-    ) -> Vec<dirotter_scan::RankedPath> {
-        if let Some(store) = self.store.as_ref() {
-            if let Some(scope_id) = store.path_index.get(scope_path).copied() {
-                if let Some(children) = store.children.get(&scope_id) {
-                    let mut items: Vec<_> = children
-                        .iter()
-                        .filter_map(|child_id| store.nodes.get(child_id.0))
-                        .map(|node| (node.path.clone(), node.size_subtree.max(node.size_self)))
-                        .collect();
-                    items
-                        .sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.as_ref().cmp(b.0.as_ref())));
-                    items.truncate(limit);
-                    return items;
-                }
-            }
-        }
-
-        let top_files = if self.scan_active() {
-            &self.live_top_files
-        } else {
-            &self.completed_top_files
-        };
-        let top_dirs = if self.scan_active() {
-            &self.live_top_dirs
-        } else {
-            &self.completed_top_dirs
-        };
-        let mut items: Vec<_> = top_dirs
-            .iter()
-            .chain(top_files.iter())
-            .filter(|(path, _)| path.as_ref() != scope_path)
-            .filter(|(path, _)| path_within_scope(path.as_ref(), scope_path))
-            .map(|(path, size)| (path.clone(), *size))
-            .collect();
-        items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.as_ref().cmp(b.0.as_ref())));
-        items.dedup_by(|a, b| a.0 == b.0);
-        items.truncate(limit);
-        items
-    }
-
-    pub(super) fn contextual_ranked_files_panel(
-        &self,
-        limit: usize,
-    ) -> (String, String, Vec<dirotter_scan::RankedPath>) {
-        if let Some(target) = self.selected_target() {
-            let scope_path = match target.kind {
-                NodeKind::Dir => Some(target.path.to_string()),
-                NodeKind::File => PathBuf::from(target.path.as_ref())
-                    .parent()
-                    .map(|parent| parent.display().to_string()),
-            };
-
-            if let Some(scope_path) = scope_path {
-                let scoped_items = self.ranked_items_in_scope(&scope_path, limit);
-                if !scoped_items.is_empty() {
-                    let scope_name = PathBuf::from(&scope_path)
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .map(|name| name.to_string())
-                        .unwrap_or_else(|| scope_path.clone());
-                    return (
-                        self.t("所选位置中的最大项目", "Largest Files In Selection")
-                            .to_string(),
-                        format!(
-                            "{}: {}",
-                            self.t("当前范围", "Current scope"),
-                            truncate_middle(&scope_name, 40)
-                        ),
-                        scoped_items,
-                    );
-                }
-            }
-        }
-
-        (
-            self.t("当前最大的文件", "Largest Files Found So Far")
-                .to_string(),
-            self.t(
-                "早期结果可能还不是最终顺序。",
-                "Early findings are not yet the final ordering.",
-            )
-            .to_string(),
-            self.current_ranked_files(limit),
-        )
-    }
-
     pub(super) fn inspector_target_view_model(
         &self,
         target: &SelectedTarget,
@@ -408,13 +318,17 @@ impl DirOtterNativeApp {
             path_value: truncate_middle(target.path.as_ref(), 34),
             path_hint: self.t("完整路径可在悬浮提示中查看", "Full path available on hover"),
             size_value: format_bytes(target.size_bytes),
-            size_hint: format!(
-                "{} {} / {} {}",
-                format_count(target.file_count),
-                self.t("文件", "files"),
-                format_count(target.dir_count),
-                self.t("目录", "dirs")
-            ),
+            size_hint: if target.kind == NodeKind::Dir && target.node_id.is_none() {
+                self.folder_empty_message().to_string()
+            } else {
+                format!(
+                    "{} {} / {} {}",
+                    format_count(target.file_count),
+                    self.t("文件", "files"),
+                    format_count(target.dir_count),
+                    self.t("目录", "dirs")
+                )
+            },
         }
     }
 
@@ -452,13 +366,12 @@ impl DirOtterNativeApp {
                     format_count(snapshot.completed_count as u64),
                     format_count(snapshot.target_count as u64)
                 ),
-                progress_hint: format!(
-                    "{} {} / {} {}",
-                    format_count(snapshot.succeeded_count as u64),
-                    self.t("成功", "succeeded"),
-                    format_count(snapshot.failed_count as u64),
-                    self.t("失败", "failed")
-                ),
+                progress_hint: if snapshot.files.processed > 0 {
+                    self.file_progress_text(snapshot.files)
+                } else {
+                    format!("{} {} / {} {}", format_count(snapshot.succeeded_count as u64),
+                        self.t("成功", "succeeded"), format_count(snapshot.failed_count as u64), self.t("失败", "failed"))
+                },
                 elapsed_value: format!("{:.1}s", snapshot.started_at.elapsed().as_secs_f32()),
                 elapsed_hint: match snapshot.mode {
                     ExecutionMode::RecycleBin => self.t("回收站删除", "Recycle-bin delete"),
@@ -594,8 +507,26 @@ impl DirOtterNativeApp {
                 self.t("移到回收站", "Move to Recycle Bin"),
             ),
         };
+        let estimated_reclaim_hint = if request.targets.iter().any(|target| {
+            cleanup::cache_label(&target.path).is_some()
+                && cleanup::known_cache_app(&target.path).is_none()
+        }) {
+            self.t(
+                "清理开发缓存后，离线使用前可能需要重新下载依赖或重新构建。",
+                "Developer caches may need to be downloaded or rebuilt before offline use.",
+            )
+        } else {
+            estimated_reclaim_hint
+        };
         CleanupDeleteConfirmViewModel {
-            intro: if request.category == CleanupCategory::Cache {
+            task_value: request.label.clone(),
+            task_hint: self.t("规则驱动清理", "Rule-driven cleanup"),
+            intro: if request.category == CleanupCategory::Cache && request.targets.iter().all(|target| target.kind == NodeKind::File) {
+                self.t(
+                    "该操作会直接删除文件或目录，不进入回收站。",
+                    "This action deletes the file or folder directly without using the recycle bin.",
+                )
+            } else if request.category == CleanupCategory::Cache {
                 self.t(
                     "只清理缓存目录中的内容，使用中的文件可能保留。此操作不经过回收站。",
                     "Only the contents of cache folders are removed. Files in use may remain. This bypasses the recycle bin.",
@@ -603,8 +534,6 @@ impl DirOtterNativeApp {
             } else {
                 intro
             },
-            task_value: request.label.clone(),
-            task_hint: self.t("规则驱动清理", "Rule-driven cleanup"),
             item_count_value: format_count(request.targets.len() as u64),
             item_count_hint,
             estimated_reclaim_value: format_bytes(request.estimated_bytes),
@@ -953,18 +882,15 @@ impl DirOtterNativeApp {
     }
 
     pub(super) fn memory_change(report: &dirotter_platform::SystemMemoryReleaseReport) -> String {
-        let before = report.before_available_phys_bytes;
-        let after = report.after_available_phys_bytes;
-        let sign = match after.cmp(&before) {
-            std::cmp::Ordering::Less => "−",
-            std::cmp::Ordering::Greater => "+",
-            std::cmp::Ordering::Equal => "",
-        };
-        format!("{sign}{}", format_bytes(before.abs_diff(after)))
+        memory_followup::signed_change(
+            report.before_available_phys_bytes,
+            report.after_available_phys_bytes,
+        )
     }
 
     pub(super) fn inspector_memory_status_view_model(&self) -> InspectorMemoryStatusViewModel {
-        let release_delta_hint = self.last_system_memory_release.map(|report| {
+        let release_delta_hint = self.last_system_memory_release.as_ref().map(|release| {
+            let report = release.report;
             let mut hint = format!(
                 "{} {}% -> {}%  |  {} {}  |  {} {}",
                 self.t("内存负载", "load"),
@@ -998,6 +924,7 @@ impl DirOtterNativeApp {
                     self.t("已裁剪系统文件缓存", "System file cache trimmed")
                 ));
             }
+            release.append_hint(self.language, &mut hint);
             hint
         });
 
@@ -1013,7 +940,8 @@ impl DirOtterNativeApp {
                 .map(|memory| format!("{}%", memory.memory_load_percent)),
             release_delta_value: self
                 .last_system_memory_release
-                .as_ref().map(Self::memory_change),
+                .as_ref()
+                .map(|release| Self::memory_change(&release.report)),
             release_delta_hint,
             active_message: self.system_memory_release_active().then(|| {
                 self.t(
@@ -1094,7 +1022,7 @@ impl DirOtterNativeApp {
                 .to_string(),
             selected_count_value: format_count(selected_count as u64),
             selected_bytes_value: format_bytes(selected_bytes),
-            select_safe_enabled: !delete_active,
+            select_safe_enabled: !delete_active && items.iter().any(|item| item.risk == RiskLevel::Low),
             clear_selected_enabled: !delete_active,
             open_selected_enabled: items.iter().any(|item| {
                 self.selection_matches_path(&item.target.path)
@@ -1123,11 +1051,16 @@ impl DirOtterNativeApp {
                     size_value: format_bytes(item.target.size_bytes),
                     risk: item.risk,
                     risk_label: self.cleanup_risk_label(item.risk),
-                    category_label: self.cleanup_category_label(item.category),
+                    category_label: cleanup::cache_label(&item.target.path)
+                        .unwrap_or_else(|| self.cleanup_category_label(item.category)),
                     unused_days_label: item.unused_days.map(|unused_days| {
                         format!("{} {}", unused_days, self.t("天未使用", "days unused"))
                     }),
-                    score_label: format!("{} {:.1}", self.t("评分", "Score"), item.cleanup_score),
+                    score_label: match item.risk {
+                        RiskLevel::Low => self.t("可直接清理", "Ready to clean"),
+                        RiskLevel::Medium => self.t("需人工检查", "Review manually"),
+                        RiskLevel::High => self.t("系统文件", "System"),
+                    }.to_string(),
                     reason_text: self.cleanup_reason_text(item),
                 })
                 .collect(),

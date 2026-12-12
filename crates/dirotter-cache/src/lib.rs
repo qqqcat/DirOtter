@@ -138,6 +138,20 @@ fn indexes_can_be_rebuilt(store: &NodeStore) -> bool {
             .all(|(index, name)| store.string_index.get(name.as_str()) == Some(&StringId(index)))
 }
 
+/// Aggregate only. Never include file names or target paths in the history.
+#[derive(Debug, Serialize, Deserialize, Default)]
+pub struct CleanupRecord {
+    pub timestamp: u64,
+    pub recycle: bool,
+    pub fast: bool,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub estimated: u64,
+    pub deleted_bytes: Option<u64>,
+    pub free_delta: Option<i64>,
+    pub elapsed_ms: u64,
+}
+
 pub struct CacheStore {
     settings_path: PathBuf,
     session_root: PathBuf,
@@ -220,6 +234,113 @@ impl CacheStore {
         let mut doc = self.read_settings_document()?;
         doc.values.insert(key.to_string(), value.to_string());
         self.write_settings_document(&doc)
+    }
+
+    pub fn cleanup_history(&self) -> Result<Vec<CleanupRecord>, StorageError> {
+        self.get_setting("cleanup_history_v1")?
+            .map(|s| serde_json::from_str(&s).map_err(decode_err))
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+
+    pub fn save_cleanup_history(&self, rows: &[CleanupRecord]) -> Result<(), StorageError> {
+        self.set_setting(
+            "cleanup_history_v1",
+            &serde_json::to_string(rows).map_err(encode_err)?,
+        )
+    }
+
+    /// Keep only hashed identities and byte counts. A missing row implies a new
+    /// directory only if the previous scan covered its depth without gaps.
+    pub fn folder_growth(
+        &self,
+        scope: &str,
+        store: &NodeStore,
+        errors: &[dirotter_core::ScanErrorRecord],
+    ) -> Result<Option<Vec<(NodeId, u64)>>, StorageError> {
+        #[derive(Serialize, Deserialize)]
+        struct Baseline {
+            scope: String,
+            complete: bool,
+            #[serde(default)]
+            recursive: bool,
+            sizes: HashMap<String, u64>,
+        }
+        let Some(root) = store.nodes.first() else {
+            return Ok(None);
+        };
+        let digest = |s: &str| blake3::hash(s.as_bytes()).to_hex().to_string();
+        let key = digest(scope);
+        let path = self.settings_path.with_file_name("folder-growth-v1.json");
+        let mut list: Vec<Baseline> = match fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(decode_err)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(io_err(e)),
+        };
+        let prev = list.iter().find(|b| b.scope == key);
+        // Errors invalidate the containing totals up to the root. Complete
+        // siblings remain comparable even if a different branch is unreadable.
+        let incomplete: std::collections::HashSet<_> = errors
+            .iter()
+            .flat_map(|e| Path::new(&e.path).ancestors())
+            .filter_map(|p| store.path_index.get(p.to_str()?).copied())
+            .collect();
+        // Bound hashing and JSON work even for a whole volume. Selecting by
+        // size also retains the ancestors of each tracked subtree.
+        const LIMIT: usize = 4096;
+        let mut dirs: Vec<_> = store
+            .nodes
+            .iter()
+            .skip(1)
+            .filter(|n| n.kind == dirotter_core::NodeKind::Dir && !incomplete.contains(&n.id))
+            .collect();
+        let complete = errors.is_empty() && dirs.len() <= LIMIT;
+        if dirs.len() > LIMIT {
+            dirs.select_nth_unstable_by(LIMIT, |a, b| {
+                b.size_subtree
+                    .cmp(&a.size_subtree)
+                    .then_with(|| a.path.cmp(&b.path))
+            });
+            dirs.truncate(LIMIT);
+        }
+        let mut sizes = HashMap::with_capacity(dirs.len());
+        let mut growth = Vec::new();
+        for node in dirs {
+            let direct = node.parent == Some(root.id);
+            // Preserve v1 top-level identities without confusing equal leaf
+            // names in different branches.
+            let name = digest(if direct {
+                store.node_name(node)
+            } else {
+                store.node_path(node)
+            });
+            let size = node.size_self.max(node.size_subtree);
+            if let Some(old) = prev
+                .filter(|b| direct || b.recursive)
+                .and_then(|b| b.sizes.get(&name).copied().or(b.complete.then_some(0)))
+            {
+                if size > old {
+                    growth.push((node.id, size - old));
+                }
+            }
+            sizes.insert(name, size);
+        }
+        let result = prev.map(|_| growth_hotspots(store, growth));
+        list.retain(|b| b.scope != key);
+        list.truncate(7);
+        list.insert(
+            0,
+            Baseline {
+                scope: key,
+                complete,
+                recursive: true,
+                sizes,
+            },
+        );
+        self.write_file_atomically(&path, |file| {
+            serde_json::to_writer(file, &list).map_err(encode_err)
+        })?;
+        Ok(result)
     }
 
     pub fn save_snapshot(&self, root: &str, store: &NodeStore) -> Result<(), StorageError> {
@@ -370,6 +491,36 @@ fn decode_err(err: impl fmt::Display) -> StorageError {
     StorageError::new(StorageErrorKind::Decode, err.to_string())
 }
 
+fn growth_hotspots(store: &NodeStore, mut growth: Vec<(NodeId, u64)>) -> Vec<(NodeId, u64)> {
+    // Prefer a deeper explanation if growing descendants account for at
+    // least half of a folder's net increase. A shrinking sibling must not
+    // conceal a child's increase, even when the parent has no net gain.
+    let ancestors =
+        |id: NodeId| std::iter::successors(store.nodes[id.0].parent, |p| store.nodes[p.0].parent);
+    let mut covered: HashMap<_, u64> = growth.iter().map(|&(id, _)| (id, 0)).collect();
+    // Scanner node IDs are allocated parent first. Credit each branch once,
+    // passing through any ancestors without a positive comparable delta.
+    growth.sort_unstable_by_key(|(id, _)| std::cmp::Reverse(id.0));
+    growth.retain(|&(id, delta)| {
+        let children = covered[&id];
+        for parent in ancestors(id) {
+            if let Some(bytes) = covered.get_mut(&parent) {
+                *bytes = bytes.saturating_add(children.max(delta));
+                break;
+            }
+        }
+        children.saturating_mul(2) < delta
+    });
+    let retained: std::collections::HashSet<_> = growth.iter().map(|&(id, _)| id).collect();
+    growth.retain(|&(id, _)| !ancestors(id).any(|p| retained.contains(&p)));
+    growth.sort_unstable_by(|(a, da), (b, db)| {
+        db.cmp(da)
+            .then_with(|| store.nodes[a.0].path.cmp(&store.nodes[b.0].path))
+    });
+    growth.truncate(5);
+    growth
+}
+
 fn snapshot_path_for(session_root: &Path, root: &str) -> PathBuf {
     let digest = blake3::hash(root.as_bytes()).to_hex().to_string();
     session_root.join(format!("{digest}.snapshot"))
@@ -463,6 +614,119 @@ fn now_unix_ms() -> u128 {
 mod tests {
     use super::*;
     use dirotter_core::NodeKind;
+
+    fn growth_tree(direct: u64, a: u64, b: u64) -> NodeStore {
+        let mut tree = NodeStore::default();
+        let root = tree.add_node(None, "root".into(), "root".into(), NodeKind::Dir, 0);
+        let user = tree.add_node(
+            Some(root),
+            "user".into(),
+            "root/user".into(),
+            NodeKind::Dir,
+            0,
+        );
+        tree.add_node(
+            Some(user),
+            "main".into(),
+            "root/user/main".into(),
+            NodeKind::File,
+            direct,
+        );
+        for (app, bytes) in [("A", a), ("B", b)] {
+            let path = format!("root/user/{app}");
+            let parent = tree.add_node(Some(user), app.into(), path.clone(), NodeKind::Dir, 0);
+            let cache = tree.add_node(
+                Some(parent),
+                "Cache".into(),
+                format!("{path}/Cache"),
+                NodeKind::Dir,
+                0,
+            );
+            tree.add_node(
+                Some(cache),
+                "private".into(),
+                format!("{path}/Cache/private"),
+                NodeKind::File,
+                bytes,
+            );
+        }
+        tree
+    }
+
+    #[test]
+    fn growth_attributes_deep_changes_without_double_counting_or_sibling_cancellation() {
+        let cache = CacheStore::for_tests().unwrap();
+        let scan = |tree: &NodeStore| cache.folder_growth("scope", tree, &[]).unwrap();
+        assert_eq!(scan(&growth_tree(0, 10, 80)), None);
+        let second = growth_tree(0, 60, 20);
+        assert_eq!(
+            scan(&second),
+            Some(vec![(second.path_index["root/user/A/Cache"], 50)])
+        );
+        let third = growth_tree(0, 90, 45);
+        assert_eq!(
+            scan(&third),
+            Some(vec![
+                (third.path_index["root/user/A/Cache"], 30),
+                (third.path_index["root/user/B/Cache"], 25)
+            ])
+        );
+        let fourth = growth_tree(100, 91, 45);
+        assert_eq!(
+            scan(&fourth),
+            Some(vec![(fourth.path_index["root/user"], 101)])
+        );
+        let json = fs::read_to_string(cache.settings_path.with_file_name("folder-growth-v1.json"))
+            .unwrap();
+        assert!(!json.contains("user") && !json.contains("Cache"));
+    }
+
+    #[test]
+    fn growth_skips_incomplete_branches_on_both_sides_of_a_comparison() {
+        let cache = CacheStore::for_tests().unwrap();
+        cache
+            .folder_growth("scope", &growth_tree(0, 10, 10), &[])
+            .unwrap();
+        let errors = [dirotter_core::ScanErrorRecord {
+            path: "root/user/A/Cache/missing".into(),
+            reason: "permission".into(),
+            kind: dirotter_core::ErrorKind::System,
+        }];
+        let partial = growth_tree(0, 30, 15);
+        let b = partial.path_index["root/user/B/Cache"];
+        assert_eq!(
+            cache.folder_growth("scope", &partial, &errors).unwrap(),
+            Some(vec![(b, 5)])
+        );
+        let complete = growth_tree(0, 60, 16);
+        assert_eq!(
+            cache.folder_growth("scope", &complete, &[]).unwrap(),
+            Some(vec![(b, 1)])
+        );
+    }
+
+    #[test]
+    fn growth_migrates_top_level_only_baseline_without_counting_existing_children_as_new() {
+        let cache = CacheStore::for_tests().unwrap();
+        let digest = |name: &str| blake3::hash(name.as_bytes()).to_hex().to_string();
+        let baseline = serde_json::json!([{"scope":digest("scope"),"complete":true,"sizes":{(digest("user")):25}}]);
+        fs::write(
+            cache.settings_path.with_file_name("folder-growth-v1.json"),
+            baseline.to_string(),
+        )
+        .unwrap();
+        let tree = growth_tree(0, 20, 10);
+        assert_eq!(
+            cache.folder_growth("scope", &tree, &[]).unwrap(),
+            Some(vec![(tree.path_index["root/user"], 5)])
+        );
+        assert_eq!(
+            cache
+                .folder_growth("scope", &growth_tree(0, 21, 10), &[])
+                .unwrap(),
+            Some(vec![(tree.path_index["root/user/A/Cache"], 1)])
+        );
+    }
 
     #[test]
     fn settings_round_trip() {

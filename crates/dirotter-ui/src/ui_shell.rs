@@ -11,126 +11,99 @@ use eframe::egui;
 use std::sync::atomic::Ordering;
 
 pub(super) fn ui_nav(app: &mut DirOtterNativeApp, ui: &mut egui::Ui) {
-    ui.add_space(4.0);
-    ui.heading("DirOtter");
-    ui.add_space(18.0);
-
-    ui.label(
-        egui::RichText::new(app.t("导航", "Navigation"))
-            .text_style(egui::TextStyle::Small)
-            .color(ui.visuals().weak_text_color()),
-    );
-    ui.add_space(6.0);
-
-    for (p, label_zh, label_en) in [
-        (Page::Dashboard, "概览", "Overview"),
-        (Page::CurrentScan, "扫描进行中", "Live Scan"),
-        (Page::Duplicates, "重复文件", "Duplicate Files"),
-        (Page::Settings, "偏好设置", "Settings"),
-    ] {
-        let selected = app.page == p;
-        let text = egui::RichText::new(app.t(label_zh, label_en))
-            .size(14.0)
-            .strong();
+    let item = |app: &mut DirOtterNativeApp, ui: &mut egui::Ui, page: Page, label: &str| {
+        let active = app.page == page;
+        let bg = if active {
+            river_teal()
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        let fg = if active {
+            egui::Color32::WHITE
+        } else {
+            ui.visuals().text_color()
+        };
         if ui
             .add_sized(
                 [ui.available_width(), super::NAV_ITEM_HEIGHT],
-                egui::SelectableLabel::new(selected, text),
+                egui::Button::new(egui::RichText::new(label).size(15.).strong().color(fg))
+                    .fill(bg)
+                    .stroke(egui::Stroke::NONE),
             )
             .clicked()
         {
-            app.navigate_to(p);
+            app.navigate_to(page);
         }
-    }
-
+    };
+    ui.add_space(6.);
+    ui.strong(app.t("导航", "Navigation"));
+    ui.separator();
+    item(
+        app,
+        ui,
+        Page::Dashboard,
+        app.t("磁盘概览", "Drive Overview"),
+    );
+    let scan_label = if app.scan_active() {
+        app.t("扫描进行中", "Live Scan")
+    } else {
+        app.t("扫描结果", "Scan results")
+    };
+    item(app, ui, Page::CurrentScan, scan_label);
+    item(app, ui, Page::Cleanup, app.t("清理中心", "Cleanup center"));
+    item(
+        app,
+        ui,
+        Page::Duplicates,
+        app.t("重复文件", "Duplicate Files"),
+    );
     if app.advanced_tools_enabled {
-        ui.add_space(12.0);
-        ui.label(
-            egui::RichText::new(app.t("高级工具", "Advanced Tools"))
-                .text_style(egui::TextStyle::Small)
-                .color(ui.visuals().weak_text_color()),
-        );
-        ui.add_space(6.0);
-        for (p, label_zh, label_en) in [
-            (Page::Errors, "错误中心", "Errors"),
-            (Page::Diagnostics, "诊断信息", "Diagnostics"),
-        ] {
-            let selected = app.page == p;
-            let text = egui::RichText::new(app.t(label_zh, label_en))
-                .size(14.0)
-                .strong();
-            if ui
-                .add_sized(
-                    [ui.available_width(), super::NAV_ITEM_HEIGHT],
-                    egui::SelectableLabel::new(selected, text),
-                )
-                .clicked()
-            {
-                app.page = p;
-            }
-        }
+        ui.separator();
+        ui.strong(app.t("高级工具", "Advanced Tools"));
+        item(app, ui, Page::Errors, app.t("错误中心", "Errors"));
+        item(app, ui, Page::Diagnostics, app.t("诊断信息", "Diagnostics"));
     }
+    ui.separator();
+    item(app, ui, Page::Settings, app.t("偏好设置", "Settings"));
 }
 
 pub(super) fn ui_toolbar(app: &mut DirOtterNativeApp, ui: &mut egui::Ui) {
-    ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new("DirOtter")
-                .size(22.0)
-                .strong()
-                .color(ui.visuals().text_color()),
-        );
-        ui.add_space(10.0);
-        let scanning = app.scan_session.is_some();
-        let finalizing = app.scan_finalizing();
+    ui.horizontal_centered(|ui| {
+        ui.label(egui::RichText::new("DirOtter").size(22.).strong());
+        ui.add_space(10.);
         status_badge(
             ui,
             app.status_text(),
-            scanning || finalizing || app.delete_active(),
+            app.scan_active() || app.delete_active() || app.duplicate_scan_session.is_some(),
         );
+        if app.scan_result_source.is_some() {
+            ui.label(truncate_middle(app.result_root(), 72))
+                .on_hover_text(app.result_root());
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let active = scanning;
-            let deleting = app.delete_active();
-            let stop_label = if app.scan_cancel_requested {
-                app.t("正在停止", "Stopping")
-            } else if active {
-                app.t("停止扫描", "Stop Scan")
-            } else if finalizing {
-                app.t("整理中", "Finalizing")
-            } else {
-                app.t("取消", "Cancel")
-            };
-            if ui
-                .add_enabled_ui(active && !app.scan_cancel_requested, |ui| {
-                    sized_button(ui, 108.0, stop_label)
-                })
-                .inner
-                .clicked()
-            {
-                if let Some(session) = &app.scan_session {
+            if let Some(session) = &app.scan_session {
+                let label = if app.scan_cancel_requested {
+                    app.t("正在停止", "Stopping")
+                } else {
+                    app.t("停止扫描", "Stop Scan")
+                };
+                if ui
+                    .add_enabled_ui(!app.scan_cancel_requested, |ui| {
+                        sized_button(ui, 158., label)
+                    })
+                    .inner
+                    .clicked()
+                {
                     session.cancel.store(true, Ordering::SeqCst);
                     app.scan_cancel_requested = true;
                     app.status = AppStatus::Cancelled;
                     app.scan_current_path = None;
                 }
-            }
-            let start_label = if active {
-                app.t("扫描中", "Scanning")
-            } else if finalizing {
-                app.t("整理中", "Finalizing")
-            } else if deleting {
-                app.t("删除中", "Deleting")
-            } else {
-                app.t("开始扫描", "Start Scan")
-            };
-            if ui
-                .add_enabled_ui(!active && !finalizing && !deleting, |ui| {
-                    sized_button(ui, 108.0, start_label)
-                })
-                .inner
-                .clicked()
+            } else if app.page != Page::Dashboard
+                && !app.scan_finalizing()
+                && sized_button(ui, 160., app.t("扫描设置", "Scan Setup")).clicked()
             {
-                app.start_scan();
+                app.navigate_to(Page::Dashboard);
             }
         });
     });
@@ -148,49 +121,65 @@ pub(super) fn ui_inspector(app: &mut DirOtterNativeApp, ui: &mut egui::Ui) {
     let execution_report_view = app.inspector_execution_report_view_model();
     let memory_status_view = app.inspector_memory_status_view_model();
     let maintenance_feedback_view = app.inspector_maintenance_feedback_view_model();
-    ui.add_space(8.0);
-    ui.label(
-        egui::RichText::new(app.t("检查器", "Inspector"))
-            .text_style(egui::TextStyle::Name("title".into())),
-    );
-    ui.label(
-        egui::RichText::new(app.t("当前聚焦对象详情", "Details for the current selection"))
-            .text_style(egui::TextStyle::Small)
-            .color(ui.visuals().weak_text_color()),
-    );
-    ui.add_space(10.0);
+    ui.spacing_mut().item_spacing.y = 8.;
     egui::ScrollArea::vertical()
         .id_source("inspector-scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            surface_panel(ui, |ui| {
-                if let Some(target) = selected_target_view.as_ref() {
-                    stat_row(
-                        ui,
-                        app.t("名称", "Name"),
-                        target.name_value.as_ref(),
-                        target.name_hint,
-                    );
-                    stat_row(
-                        ui,
-                        app.t("路径", "Path"),
-                        &target.path_value,
-                        target.path_hint,
-                    );
-                    stat_row(
-                        ui,
-                        app.t("大小", "Size"),
-                        &target.size_value,
-                        &target.size_hint,
-                    );
-                } else {
-                    ui.label(app.t(
-                        "尚未选择任何文件或目录。可以从实时列表、重复文件或错误中心点选对象。",
-                        "No file or folder is selected yet. Pick one from the live list, duplicate review, or errors.",
-                    ));
+            if let Some(target) = selected_target_view.as_ref() {
+                ui.heading(app.t("检查器", "Inspector"));
+                super::surface_frame(ui)
+                    .inner_margin(egui::Margin::same(16.))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(target.name_value.as_ref()).strong(),
+                            )
+                            .wrap(),
+                        );
+                        ui.label(&target.path_value)
+                            .on_hover_text(selected_target.as_ref().unwrap().path.as_ref());
+                        ui.separator();
+                        ui.label(egui::RichText::new(&target.size_value).size(23.).strong());
+                        ui.small(&target.size_hint);
+                    });
+            }
+            if selected_target.is_none() {
+                if let Some(volume) = app.current_volume_info() {
+                    super::surface_frame(ui)
+                        .inner_margin(egui::Margin::same(16.))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            let used = volume.total_bytes.saturating_sub(volume.available_bytes);
+                            let fraction = used as f32 / volume.total_bytes.max(1) as f32;
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(super::short_volume_label(&volume))
+                                        .size(19.)
+                                        .strong(),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.strong(format!("{:.0}%", fraction * 100.));
+                                    },
+                                );
+                            });
+                            ui.add(
+                                egui::ProgressBar::new(fraction)
+                                    .fill(river_teal())
+                                    .desired_width(ui.available_width()),
+                            );
+                            ui.label(format!(
+                                "{} {}  /  {}",
+                                app.t("磁盘已用", "Used"),
+                                format_bytes(used),
+                                format_bytes(volume.total_bytes)
+                            ));
+                        });
                 }
-            });
-
+            }
             if let Some(snapshot) = delete_task_view.as_ref() {
                 ui.add_space(10.0);
                 surface_panel(ui, |ui| {
@@ -241,83 +230,163 @@ pub(super) fn ui_inspector(app: &mut DirOtterNativeApp, ui: &mut egui::Ui) {
                 });
             }
 
-            ui.add_space(10.0);
-            surface_panel(ui, |ui| {
-                ui.label(
-                    egui::RichText::new(app.t("快速操作", "Quick Actions"))
-                        .text_style(egui::TextStyle::Name("title".into())),
-                );
-                ui.label(
-                    egui::RichText::new(&inspector_actions_view.section_description)
-                        .text_style(egui::TextStyle::Small)
-                        .color(ui.visuals().weak_text_color()),
-                );
-                ui.add_space(8.0);
-                ui.vertical(|ui| {
-                    if ui
-                        .add_enabled_ui(inspector_actions_view.can_open_location, |ui| {
-                            sized_button(
-                                ui,
-                                ui.available_width(),
-                                &inspector_actions_view.open_location_label,
-                            )
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        if let Some(target) = selected_target.as_ref() {
-                            app.open_path_location(target.path.as_ref());
-                        }
-                    }
-                    if inspector_actions_view.show_fast_cleanup
-                        && ui
-                            .add_enabled_ui(inspector_actions_view.can_fast_cleanup, |ui| {
-                                sized_primary_button(
-                                    ui,
-                                    ui.available_width(),
-                                    &inspector_actions_view.fast_cleanup_label,
-                                )
-                            })
-                            .inner
-                            .clicked()
-                    {
-                        if let Some(target) = selected_target.clone() {
-                            app.queue_delete_for_target(target, ExecutionMode::FastPurge);
-                        }
-                    }
-                    if ui
-                        .add_enabled_ui(inspector_actions_view.can_recycle, |ui| {
-                            sized_button(ui, ui.available_width(), &inspector_actions_view.recycle_label)
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        app.execute_selected_delete(ExecutionMode::RecycleBin);
-                    }
-                    if ui
-                        .add_enabled_ui(inspector_actions_view.can_permanent_delete, |ui| {
-                            sized_danger_button(
-                                ui,
-                                ui.available_width(),
-                                &inspector_actions_view.permanent_label,
-                            )
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        if let Some(target) = selected_target.clone() {
-                            app.pending_delete_confirmation = Some(PendingDeleteConfirmation {
-                                request: DirOtterNativeApp::delete_request_for_target(
-                                    target.clone(),
-                                    app.selection_origin(),
-                                ),
-                                risk: app.risk_for_path(target.path.as_ref()),
+            if selected_target.is_some()
+                || explorer_feedback_view.is_some()
+                || (app.cleanup.receipt.is_none()
+                    && (delete_feedback_view.is_some() || execution_report_view.is_some()))
+            {
+                super::surface_frame(ui)
+                    .inner_margin(egui::Margin::same(16.))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        if selected_target.is_some() {
+                            ui.strong(app.t("快速操作", "Quick Actions"));
+                            ui.vertical(|ui| {
+                                if ui
+                                    .add_enabled_ui(
+                                        inspector_actions_view.can_open_location,
+                                        |ui| {
+                                            sized_button(
+                                                ui,
+                                                ui.available_width(),
+                                                &inspector_actions_view.open_location_label,
+                                            )
+                                        },
+                                    )
+                                    .inner
+                                    .clicked()
+                                {
+                                    if let Some(target) = selected_target.as_ref() {
+                                        app.open_path_location(target.path.as_ref());
+                                    }
+                                }
+                                if inspector_actions_view.show_fast_cleanup
+                                    && ui
+                                        .add_enabled_ui(
+                                            inspector_actions_view.can_fast_cleanup,
+                                            |ui| {
+                                                sized_primary_button(
+                                                    ui,
+                                                    ui.available_width(),
+                                                    &inspector_actions_view.fast_cleanup_label,
+                                                )
+                                            },
+                                        )
+                                        .inner
+                                        .clicked()
+                                {
+                                    if let Some(target) = selected_target.clone() {
+                                        app.queue_delete_for_target(
+                                            target,
+                                            ExecutionMode::FastPurge,
+                                        );
+                                    }
+                                }
+                                if ui
+                                    .add_enabled_ui(inspector_actions_view.can_recycle, |ui| {
+                                        sized_button(
+                                            ui,
+                                            ui.available_width(),
+                                            &inspector_actions_view.recycle_label,
+                                        )
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    app.execute_selected_delete(ExecutionMode::RecycleBin);
+                                }
+                                if ui
+                                    .add_enabled_ui(
+                                        inspector_actions_view.can_permanent_delete,
+                                        |ui| {
+                                            sized_danger_button(
+                                                ui,
+                                                ui.available_width(),
+                                                &inspector_actions_view.permanent_label,
+                                            )
+                                        },
+                                    )
+                                    .inner
+                                    .clicked()
+                                {
+                                    if let Some(target) = selected_target.clone() {
+                                        app.pending_delete_confirmation =
+                                            Some(PendingDeleteConfirmation {
+                                                request:
+                                                    DirOtterNativeApp::delete_request_for_target(
+                                                        target.clone(),
+                                                        app.selection_origin(),
+                                                    ),
+                                                risk: app.risk_for_path(target.path.as_ref()),
+                                            });
+                                    }
+                                }
                             });
                         }
-                    }
-                    ui.add_space(6.0);
+                        if let Some(message) = explorer_feedback_view.as_ref() {
+                            ui.add_space(8.0);
+                            tone_banner(ui, &message.title, &message.message);
+                        }
+                        if let Some((feedback, success)) = delete_feedback_view.as_ref() {
+                            ui.add_space(10.0);
+                            tone_banner(ui, &feedback.title, &feedback.message);
+                            if !success {
+                                ui.add_space(6.0);
+                            }
+                        }
+                        if let Some(report) = execution_report_view.as_ref() {
+                            ui.add_space(10.0);
+                            stat_row(
+                                ui,
+                                &report.title,
+                                &report.summary_value,
+                                &report.summary_hint,
+                            );
+                            if let Some(label) = report.failure_detail_label.as_ref() {
+                                ui.add_space(8.0);
+                                let response = ui.add_sized(
+                                    [ui.available_width(), super::CONTROL_HEIGHT],
+                                    egui::Button::new(label),
+                                );
+                                let response =
+                                    if let Some(hint) = report.failure_detail_hint.as_ref() {
+                                        response.on_hover_text(hint)
+                                    } else {
+                                        response
+                                    };
+                                if response.clicked() {
+                                    app.set_execution_failure_details_open(true);
+                                }
+                            }
+                        }
+                    });
+            }
+            super::surface_frame(ui)
+                .inner_margin(egui::Margin::same(16.))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(
+                        egui::RichText::new(app.t("系统内存", "System memory"))
+                            .size(18.)
+                            .strong(),
+                    );
                     ui.separator();
-                    ui.add_space(6.0);
+                    if let Some(system_free) = memory_status_view.system_free_value.as_ref() {
+                        ui.label(app.t("可用内存", "Available RAM"));
+                        ui.label(egui::RichText::new(system_free).size(28.0).strong());
+                        ui.add_space(8.0);
+                    }
+
+                    if let Some(load_value) = memory_status_view.load_value.as_ref() {
+                        stat_row(ui, app.t("内存负载", "load"), load_value, "");
+                        ui.add_space(6.0);
+                    }
+                    if let Some(process_memory) =
+                        memory_status_view.process_working_set_value.as_ref()
+                    {
+                        stat_row(ui, "DirOtter", process_memory, "");
+                    }
+
                     if ui
                         .add_enabled_ui(inspector_actions_view.can_release_memory, |ui| {
                             sized_primary_button(
@@ -332,101 +401,61 @@ pub(super) fn ui_inspector(app: &mut DirOtterNativeApp, ui: &mut egui::Ui) {
                     {
                         app.start_system_memory_release();
                     }
-                });
-                if let Some(message) = explorer_feedback_view.as_ref() {
-                    ui.add_space(8.0);
-                    tone_banner(ui, &message.title, &message.message);
-                }
-                if let Some((feedback, success)) = delete_feedback_view.as_ref() {
-                    ui.add_space(10.0);
-                    tone_banner(ui, &feedback.title, &feedback.message);
-                    if !success {
-                        ui.add_space(6.0);
-                    }
-                }
-                if let Some(report) = execution_report_view.as_ref() {
-                    ui.add_space(10.0);
-                    stat_row(
-                        ui,
-                        &report.title,
-                        &report.summary_value,
-                        &report.summary_hint,
-                    );
-                    if let Some(label) = report.failure_detail_label.as_ref() {
-                        ui.add_space(8.0);
-                        let response = ui.add_sized(
-                            [ui.available_width(), super::CONTROL_HEIGHT],
-                            egui::Button::new(label),
+                    if let Some(active_message) = memory_status_view.active_message.as_ref() {
+                        ui.add_space(10.0);
+                        tone_banner(
+                            ui,
+                            app.t("一键释放系统内存", "Release System Memory"),
+                            active_message,
                         );
-                        let response = if let Some(hint) = report.failure_detail_hint.as_ref() {
-                            response.on_hover_text(hint)
-                        } else {
-                            response
-                        };
-                        if response.clicked() {
-                            app.set_execution_failure_details_open(true);
+                    }
+
+                    if let Some(delta) = memory_status_view.release_delta_value.as_ref() {
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(10.0);
+                        ui.label(
+                            egui::RichText::new(app.t("最近执行", "Last Action"))
+                                .text_style(egui::TextStyle::Small)
+                                .color(ui.visuals().weak_text_color()),
+                        );
+                        ui.add_space(6.0);
+                        stacked_stat_block(
+                            ui,
+                            app.t("可用内存", "Available RAM"),
+                            delta,
+                            memory_status_view
+                                .release_delta_hint
+                                .as_deref()
+                                .unwrap_or(""),
+                        );
+                    }
+                    if let Some(release) = &app.last_system_memory_release {
+                        if release.checkpoints().next().is_some() {
+                            ui.separator();
+                            ui.strong(
+                                app.t("可用内存较释放前", "Available RAM vs. before release"),
+                            );
+                            for (seconds, net) in release.checkpoints() {
+                                ui.horizontal(|ui| {
+                                    ui.label(format!("{seconds} s"));
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.strong(net);
+                                        },
+                                    );
+                                });
+                            }
                         }
                     }
-                }
-            });
-
-            ui.add_space(10.0);
-            surface_panel(ui, |ui| {
-                ui.label(
-                    egui::RichText::new(app.t("一键释放系统内存", "Release System Memory"))
-                        .text_style(egui::TextStyle::Name("title".into())),
-                );
-                ui.add_space(10.0);
-                if let Some(system_free) = memory_status_view.system_free_value.as_ref() {
-                    ui.label(app.t("可用内存", "Available RAM"));
-                    ui.label(egui::RichText::new(system_free).size(28.0).strong());
-                    ui.add_space(8.0);
-                }
-
-                if let Some(load_value) = memory_status_view.load_value.as_ref() {
-                    stat_row(ui, app.t("内存负载", "load"), load_value, "");
-                    ui.add_space(6.0);
-                }
-                if let Some(process_memory) = memory_status_view.process_working_set_value.as_ref() {
-                    stat_row(ui, "DirOtter", process_memory, "");
-                }
-
-                if let Some(active_message) = memory_status_view.active_message.as_ref() {
-                    ui.add_space(10.0);
-                    tone_banner(
-                        ui,
-                        app.t("一键释放系统内存", "Release System Memory"),
-                        active_message,
-                    );
-                }
-
-                if let Some(delta) = memory_status_view.release_delta_value.as_ref() {
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.add_space(10.0);
-                    ui.label(
-                        egui::RichText::new(app.t("最近执行", "Last Action"))
-                            .text_style(egui::TextStyle::Small)
-                            .color(ui.visuals().weak_text_color()),
-                    );
-                    ui.add_space(6.0);
-                    stacked_stat_block(
-                        ui,
-                        app.t("可用内存", "Available RAM"),
-                        delta,
-                        memory_status_view
-                            .release_delta_hint
-                            .as_deref()
-                            .unwrap_or(""),
-                    );
-                }
-                if let Some((feedback, success)) = maintenance_feedback_view.as_ref() {
-                    if !success {
-                        ui.add_space(10.0);
-                        tone_banner(ui, &feedback.title, &feedback.message);
+                    if let Some((feedback, success)) = maintenance_feedback_view.as_ref() {
+                        if !success {
+                            ui.add_space(10.0);
+                            tone_banner(ui, &feedback.title, &feedback.message);
+                        }
                     }
-                }
-            });
+                });
             ui.add_space(20.0);
         });
 }

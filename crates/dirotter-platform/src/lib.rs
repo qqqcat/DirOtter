@@ -8,11 +8,14 @@ mod volume;
 use serde::Serialize;
 
 pub use delete::{
-    purge_all_staging_roots, purge_staged_path, stage_for_fast_cleanup, STAGING_DIR_NAME,
+    purge_all_staging_roots, purge_staged_path, stage_for_fast_cleanup, CacheStage,
+    STAGING_DIR_NAME,
 };
 pub use error::{map_io_error, PlatformError, PlatformErrorKind};
 pub use explorer::{reveal_in_explorer, select_in_explorer};
-pub use fs_meta::{is_reparse_point, normalize_path, stable_file_identity, FileIdentity};
+pub use fs_meta::{
+    is_reparse_point, normalize_path, open_regular_file, stable_file_identity, FileIdentity,
+};
 pub use trash::move_to_recycle_bin;
 pub use volume::{list_volumes, volume_info, VolumeInfo};
 

@@ -6,7 +6,6 @@ use crate::{
 use dirotter_actions::{is_internal_cleanup_name, ExecutionMode};
 use dirotter_core::{NodeKind, NodeStore, RiskLevel};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum CleanupCategory {
@@ -56,40 +55,70 @@ fn cleanup_rule_path(path: &str) -> String {
 
 pub(crate) fn cleanup_category_for_path(path: &str, kind: NodeKind) -> CleanupCategory {
     let lower = cleanup_rule_path(path);
-    if is_system_path(&lower) {
+    category_for_normalized_path(&lower, kind)
+}
+
+// An executable is normally part of an application. Only standalone downloads
+// with a setup marker in the filename are eligible for manual review.
+fn standalone_setup(lower: &str) -> bool {
+    let Some((dir, name)) = lower.rsplit_once('\\') else {
+        return false;
+    };
+    if !matches!(
+        dir.rsplit('\\').next(),
+        Some("downloads" | "desktop" | "installers" | "安装包")
+    ) || is_system_path(lower)
+        || dir
+            .split('\\')
+            .any(|part| matches!(part, "appdata" | "node_modules" | "bin" | "dist"))
+    {
+        return false;
+    }
+    let stem = name.trim_end_matches(".exe");
+    !stem.contains("uninstall")
+        && stem
+            .split(['-', '_', '.', ' '])
+            .any(|word| word.ends_with("setup") || word.ends_with("installer"))
+}
+
+fn category_for_normalized_path(lower: &str, kind: NodeKind) -> CleanupCategory {
+    if is_system_path(lower) {
         return CleanupCategory::System;
     }
-    if is_cache_path(&lower, kind) {
+    if is_cache_path(lower, kind) {
         return CleanupCategory::Cache;
     }
     if lower.contains("\\downloads\\") || lower.ends_with("\\downloads") {
         return CleanupCategory::Downloads;
     }
-    let extension = PathBuf::from(path)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(|ext| format!(".{}", ext.to_ascii_lowercase()))
-        .unwrap_or_default();
+    let extension = lower.rsplit_once('.').map_or("", |(_, ext)| ext);
     if matches!(
-        extension.as_str(),
-        ".mp4" | ".mkv" | ".avi" | ".mov" | ".wmv" | ".flv" | ".webm"
+        extension,
+        "mp4" | "mkv" | "avi" | "mov" | "wmv" | "flv" | "webm"
     ) {
         return CleanupCategory::Video;
     }
-    if matches!(extension.as_str(), ".zip" | ".rar" | ".7z" | ".tar" | ".gz") {
+    if matches!(extension, "zip" | "rar" | "7z" | "tar" | "gz") {
         return CleanupCategory::Archive;
     }
-    if matches!(extension.as_str(), ".exe" | ".msi" | ".pkg" | ".dmg") {
+    if kind == NodeKind::File
+        && (matches!(
+            extension,
+            "msi" | "msix" | "msixbundle" | "appx" | "appxbundle" | "pkg" | "dmg"
+        ) || (extension == "exe" && standalone_setup(lower)))
+    {
         return CleanupCategory::Installer;
     }
-    if matches!(
-        extension.as_str(),
-        ".jpg" | ".jpeg" | ".png" | ".gif" | ".bmp" | ".webp" | ".heic"
-    ) {
+    if matches!(extension, "jpg" | "jpeg" | "png" | "gif" | "webp" | "heic") {
         return CleanupCategory::Image;
     }
     CleanupCategory::Other
 }
+
+#[path = "cache_rules.rs"]
+mod cache_rules;
+use cache_rules::is_app_cache_name;
+pub(crate) use cache_rules::{cache_label, known_cache_app, quick_cache_paths};
 
 pub(crate) fn cleanup_risk_for_path(path: &str, category: CleanupCategory) -> RiskLevel {
     let lower = cleanup_rule_path(path);
@@ -99,25 +128,10 @@ pub(crate) fn cleanup_risk_for_path(path: &str, category: CleanupCategory) -> Ri
         || lower.ends_with("\\swapfile.sys")
     {
         RiskLevel::High
-    } else if lower.split('\\').any(|part| matches!(part, "temp" | "tmp")) {
-        // Temp often contains active installers, build tools, and user projects.
-        RiskLevel::Medium
-    } else if category == CleanupCategory::Cache {
-        // A project or backup can also contain folders named Cache.
-        if lower.contains("\\appdata\\local\\")
-            || lower.contains("\\appdata\\locallow\\")
-            || lower.contains("\\appdata\\roaming\\")
-            || lower.ends_with("\\__pycache__")
-            || lower.contains("\\__pycache__\\")
-        {
-            RiskLevel::Low
-        } else {
-            RiskLevel::Medium
-        }
-    } else if lower.contains("\\appdata\\") {
-        RiskLevel::Medium
-    } else {
+    } else if category == CleanupCategory::Cache && known_cache_app(path).is_some() {
         RiskLevel::Low
+    } else {
+        RiskLevel::Medium
     }
 }
 
@@ -136,10 +150,12 @@ pub(crate) fn build_cleanup_analysis(store: &NodeStore) -> CleanupAnalysis {
         .nodes
         .iter()
         .filter(|node| {
-            let path = store.node_path(node);
+            let size = node.size_subtree.max(node.size_self);
             node.kind == NodeKind::Dir
-                && node.size_subtree.max(node.size_self) >= MIN_CACHE_DIR_BYTES
-                && cleanup_category_for_path(path, node.kind) == CleanupCategory::Cache
+                && size > 0
+                && (size >= MIN_CACHE_DIR_BYTES || is_app_cache_name(store.node_name(node)))
+                && cleanup_category_for_path(store.node_path(node), node.kind)
+                    == CleanupCategory::Cache
         })
         .collect();
     cache_dirs.sort_by(|a, b| {
@@ -174,11 +190,12 @@ pub(crate) fn build_cleanup_analysis(store: &NodeStore) -> CleanupAnalysis {
             .size_subtree
             .max(node.size_self)
             .saturating_sub(excluded_bytes);
-        if size_bytes < MIN_CACHE_DIR_BYTES {
+        let risk = cleanup_risk_for_path(node_path, CleanupCategory::Cache);
+        if size_bytes == 0 || (size_bytes < MIN_CACHE_DIR_BYTES && cache_label(node_path).is_none())
+        {
             continue;
         }
         cache_scope_paths.insert(node_path);
-        let risk = cleanup_risk_for_path(node_path, CleanupCategory::Cache);
         let target = SelectedTarget {
             node_id: Some(node.id),
             name: store
@@ -218,8 +235,14 @@ pub(crate) fn build_cleanup_analysis(store: &NodeStore) -> CleanupAnalysis {
             continue;
         }
 
-        let category = cleanup_category_for_path(node_path, node.kind);
-        if category == CleanupCategory::System && is_internal_path(&cleanup_rule_path(node_path)) {
+        let lower = cleanup_rule_path(node_path);
+        // Filter before grouping: changing the category alone would leak large
+        // application binaries into Downloads, Cache or Other instead.
+        if lower.ends_with(".exe") && !standalone_setup(&lower) {
+            continue;
+        }
+        let category = category_for_normalized_path(&lower, node.kind);
+        if category == CleanupCategory::System && is_internal_path(&lower) {
             continue;
         }
         if category == CleanupCategory::Other && node.size_self < MIN_CLEANUP_BYTES * 4 {
@@ -236,9 +259,6 @@ pub(crate) fn build_cleanup_analysis(store: &NodeStore) -> CleanupAnalysis {
         };
         let unused_days = None;
         let score = cleanup_score(node.size_self, unused_days, category, risk);
-        if risk != RiskLevel::High && score < 1.0 {
-            continue;
-        }
 
         push_ranked_cleanup_candidate(
             &mut category_candidates,
@@ -326,9 +346,7 @@ pub(crate) fn cleanup_delete_mode_for_category(category: CleanupCategory) -> Exe
 }
 
 pub(crate) fn can_fast_purge_path(path: &str, kind: NodeKind) -> bool {
-    let category = cleanup_category_for_path(path, kind);
-    let risk = cleanup_risk_for_path(path, category);
-    category == CleanupCategory::Cache && risk == RiskLevel::Low
+    kind == NodeKind::Dir && known_cache_app(path).is_some()
 }
 
 fn cleanup_sort_priority(category: CleanupCategory) -> usize {
@@ -371,6 +389,10 @@ fn is_cache_path(lower_path: &str, kind: NodeKind) -> bool {
         },
     };
     match directory.rsplit('\\').next() {
+        Some(
+            "cache2" | "_cacache" | "build-cache-1" | "dawncache" | "dawngraphitecache"
+            | "dawnwebgpucache" | "graphitedawncache" | "grshadercache",
+        ) => kind == NodeKind::Dir && cache_label(directory).is_some(),
         Some("temp" | "tmp") => kind == NodeKind::Dir,
         Some(
             "cache" | ".cache" | "localcache" | "inetcache" | "__pycache__" | "gpucache"
@@ -408,9 +430,13 @@ fn cleanup_candidate_limit(risk: RiskLevel) -> usize {
     }
 }
 
-fn rank_cleanup_candidate(candidate: &CleanupCandidate) -> (i64, i64) {
+fn rank_cleanup_candidate(candidate: &CleanupCandidate) -> (bool, i64, u64) {
     let score_key = (candidate.cleanup_score * 10.0).round() as i64;
-    (score_key, candidate.target.size_bytes as i64)
+    (
+        candidate.risk == RiskLevel::Low,
+        score_key,
+        candidate.target.size_bytes,
+    )
 }
 
 fn push_ranked_cleanup_candidate(
@@ -486,7 +512,6 @@ mod tests {
     fn quick_cleanup_excludes_system_and_ambiguous_cache_directories() {
         let mut store = NodeStore::default();
         let root = store.add_node(None, "C:".into(), r"C:\".into(), NodeKind::Dir, 0);
-        let safe = r"C:\Users\A\AppData\Roaming\douyin\Cache";
         let protected = [
             r"C:\Windows\WinSxS\Temp",
             r"C:\Windows\assembly\temp",
@@ -497,16 +522,14 @@ mod tests {
         ];
         let ambiguous = [
             r"C:\Users\A\AppData\Local\Temp",
+            r"C:\Users\A\AppData\Local\unknown\Cache",
+            r"C:\Users\A\AppData\Roaming\douyin\Cache",
             r"C:\projects\Temp",
             r"C:\projects\tmp",
             r"C:\projects\.cache",
         ];
         let templates = r"C:\Users\A\AppData\Local\Templates";
-        for path in protected
-            .into_iter()
-            .chain(ambiguous)
-            .chain([templates, safe])
-        {
+        for path in protected.into_iter().chain(ambiguous).chain([templates]) {
             let dir = store.add_node(Some(root), "dir".into(), path.into(), NodeKind::Dir, 0);
             store.add_node(
                 Some(dir),
@@ -518,11 +541,7 @@ mod tests {
         }
 
         let analysis = build_cleanup_analysis(&store);
-        assert_eq!(analysis.quick_clean_bytes, MIN_CACHE_DIR_BYTES);
-        assert!(analysis
-            .items
-            .iter()
-            .any(|item| item.target.path.as_ref() == safe && item.risk == RiskLevel::Low));
+        assert_eq!(analysis.quick_clean_bytes, 0);
         for path in protected {
             assert!(
                 analysis.items.iter().any(|item| {
@@ -547,5 +566,172 @@ mod tests {
             .items
             .iter()
             .any(|item| item.target.path.starts_with(templates)));
+    }
+
+    #[test]
+    fn installed_programs_are_absent_from_all_cleanup_categories() {
+        let mut store = NodeStore::default();
+        for path in [
+            r"D:\JobAssistant\node_modules\electron\dist\electron.exe",
+            r"D:\Telegram Desktop\Telegram.exe",
+            r"D:\Douyin\5.6.1\douyin.exe",
+            r"D:\Downloads\portable.EXE",
+            r"D:\Downloads\portable\setup.exe",
+            r"D:\Downloads\Uninstaller.exe",
+            r"D:\Apps\Tool\Setup.exe",
+            r"D:\Apps\Tool\unins000.exe",
+            r"D:\Apps\Tool\Cache\helper.exe",
+            r"D:\node_modules\example\installers\setup.exe",
+            r"C:\Program Files\App\Installer.exe",
+            r"C:\Users\A\AppData\Local\Downloads\Setup.exe",
+        ] {
+            store.add_node(
+                None,
+                path.rsplit('\\').next().unwrap().into(),
+                path.into(),
+                NodeKind::File,
+                MIN_CLEANUP_BYTES * 8,
+            );
+        }
+        let analysis = build_cleanup_analysis(&store);
+        assert!(
+            analysis.items.is_empty(),
+            "{:?}",
+            analysis
+                .items
+                .iter()
+                .map(|i| &i.target.path)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(analysis.reclaimable_bytes, 0);
+    }
+
+    #[test]
+    fn standalone_installers_remain_manual_review_only() {
+        let mut store = NodeStore::default();
+        for path in [
+            r"C:\Downloads\setup.exe",
+            r"C:/Users/A/Desktop/VSCodeUserSetup-x64-1.99.0.EXE",
+            r"D:\Installers\App-Installer.exe",
+            r"D:\Bundles\app.msi",
+            r"D:\Bundles\app.msix",
+        ] {
+            store.add_node(
+                None,
+                "item".into(),
+                path.into(),
+                NodeKind::File,
+                MIN_CLEANUP_BYTES,
+            );
+        }
+        let analysis = build_cleanup_analysis(&store);
+        assert_eq!(analysis.items.len(), 5);
+        assert_eq!(
+            analysis
+                .items
+                .iter()
+                .filter(|i| i.category == CleanupCategory::Installer)
+                .count(),
+            4
+        );
+        assert!(analysis.items.iter().all(|i| i.risk == RiskLevel::Medium));
+        assert_eq!(analysis.quick_clean_bytes, 0);
+    }
+
+    #[test]
+    fn personal_files_meeting_size_thresholds_are_review_only_even_with_low_scores() {
+        let mut store = NodeStore::default();
+        for (path, multiple) in [
+            (r"C:\Downloads\setup.exe", 1),
+            (r"C:\Pictures\family.jpg", 1),
+            (r"C:\Documents\archive.zip", 1),
+            (r"C:\Desktop\recording.mkv", 1),
+            (r"C:\Desktop\installer.msi", 1),
+            (r"C:\Documents\design.psd", 4),
+            (r"C:\projects\cache\notes.bin", 1),
+        ] {
+            store.add_node(
+                None,
+                "file".into(),
+                path.into(),
+                NodeKind::File,
+                multiple * MIN_CLEANUP_BYTES,
+            );
+        }
+        let analysis = build_cleanup_analysis(&store);
+        assert_eq!(analysis.items.len(), 7);
+        assert_eq!(analysis.quick_clean_bytes, 0);
+        assert!(analysis
+            .items
+            .iter()
+            .all(|item| item.risk == RiskLevel::Medium));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_exact_app_cache_leaves_under_current_profile_are_automatic() {
+        let local = std::env::var("LOCALAPPDATA").unwrap();
+        let roaming = std::env::var("APPDATA").unwrap();
+        let profile = format!(r"{local}\Google\Chrome\User Data\Default");
+        for (path, name) in [
+            (format!(r"{profile}\Cache"), "Google Chrome"),
+            (
+                format!(r"{local}\Microsoft\Edge\User Data\Profile 12\Code Cache"),
+                "Microsoft Edge",
+            ),
+            (format!(r"{roaming}\Code\GPUCache"), "Visual Studio Code"),
+            (format!(r"{roaming}\douyin\Code Cache"), "Douyin"),
+        ] {
+            assert_eq!(known_cache_app(&path), Some(name));
+            assert!(can_fast_purge_path(&path, NodeKind::Dir));
+            assert!(!can_fast_purge_path(&path, NodeKind::File));
+        }
+        for path in [
+            profile.clone(),
+            format!(r"{profile}\Cache\notes.pdf"),
+            format!(r"{profile}\Service Worker\Cache"),
+            format!(r"{local}\Google\Chrome\User Data\Profile backup\Cache"),
+            format!(r"{local}\backup\Google\Chrome\User Data\Default\Cache"),
+            format!(r"{local}\unknown\Cache"),
+            format!(r"{roaming}\Code\User\Cache"),
+            format!(r"{roaming}\Code\CachedData"),
+            format!(r"{roaming}\douyin\Cache"),
+        ] {
+            assert_eq!(known_cache_app(&path), None, "{path}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn small_known_caches_survive_ranking_without_promoting_their_parent() {
+        let local = std::env::var("LOCALAPPDATA").unwrap();
+        let profile = format!(r"{local}\Google\Chrome\User Data\Default");
+        let mut store = NodeStore::default();
+        let root = store.add_node(None, "Default".into(), profile.clone(), NodeKind::Dir, 0);
+        for leaf in ["Cache", "Code Cache", "GPUCache"] {
+            store.add_node(
+                Some(root),
+                leaf.into(),
+                format!(r"{profile}\{leaf}"),
+                NodeKind::Dir,
+                1024,
+            );
+        }
+        for i in 0..MAX_CACHE_CLEANUP_ITEMS {
+            store.add_node(
+                None,
+                "Cache".into(),
+                format!(r"C:\projects\{i}\Cache"),
+                NodeKind::Dir,
+                MIN_CACHE_DIR_BYTES,
+            );
+        }
+        let analysis = build_cleanup_analysis(&store);
+        assert_eq!(analysis.quick_clean_bytes, 3 * 1024);
+        assert_eq!(analysis.items.len(), MAX_CACHE_CLEANUP_ITEMS);
+        assert!(analysis
+            .items
+            .iter()
+            .all(|item| item.target.node_id != Some(root)));
     }
 }
