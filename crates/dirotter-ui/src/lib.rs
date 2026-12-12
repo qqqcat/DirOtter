@@ -51,7 +51,6 @@ use controller::{
 const MAX_PENDING_BATCH_EVENTS: usize = 32;
 const MAX_PENDING_SNAPSHOTS: usize = 8;
 const MAX_LIVE_FILES: usize = 20_000;
-const MAX_CLEANUP_DETAIL_ITEMS: usize = 48;
 const MAX_CACHE_CLEANUP_ITEMS: usize = 96;
 const MAX_CLEANUP_ITEMS_PER_CATEGORY: usize = 24;
 const MAX_BLOCKED_ITEMS_PER_CATEGORY: usize = 12;
@@ -231,6 +230,7 @@ pub(crate) struct DeleteRequestScope {
 
 #[derive(Clone)]
 struct CleanupDeleteRequest {
+    category: CleanupCategory,
     label: String,
     targets: Vec<SelectedTarget>,
     estimated_bytes: u64,
@@ -750,13 +750,6 @@ impl DirOtterNativeApp {
         self.selection.selected_path.as_deref() == Some(path)
     }
 
-    fn selection_matches_target(&self, target: &SelectedTarget) -> bool {
-        target
-            .node_id
-            .is_some_and(|node_id| self.selection.selected_node == Some(node_id))
-            || self.selection_matches_path(target.path.as_ref())
-    }
-
     fn cleanup_category_label(&self, category: CleanupCategory) -> &'static str {
         match category {
             CleanupCategory::Cache => self.t("缓存文件", "Cache"),
@@ -873,19 +866,7 @@ impl DirOtterNativeApp {
     fn apply_cleanup_analysis(&mut self, analysis: Option<CleanupAnalysis>) {
         self.cleanup.analysis = analysis;
         self.cleanup.detail_category = None;
-        self.cleanup.selected_paths = self
-            .cleanup
-            .analysis
-            .as_ref()
-            .map(|analysis| {
-                analysis
-                    .items
-                    .iter()
-                    .filter(|item| item.risk == RiskLevel::Low)
-                    .map(|item| item.target.path.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
+        self.cleanup.selected_paths.clear();
         self.cleanup.pending_delete = None;
     }
 
@@ -909,7 +890,6 @@ impl DirOtterNativeApp {
                 .cmp(&a.target.size_bytes)
                 .then_with(|| a.target.path.cmp(&b.target.path))
         });
-        items.truncate(MAX_CLEANUP_DETAIL_ITEMS);
         items
     }
 
@@ -917,8 +897,8 @@ impl DirOtterNativeApp {
         cleanup::cleanup_delete_mode_for_category(category)
     }
 
-    fn can_fast_purge_path(&self, path: &str) -> bool {
-        cleanup::can_fast_purge_path(path)
+    fn can_fast_purge_target(&self, target: &SelectedTarget) -> bool {
+        cleanup::can_fast_purge_path(&target.path, target.kind)
     }
 
     fn selected_cleanup_totals(&self, category: CleanupCategory) -> (usize, u64) {
@@ -938,7 +918,7 @@ impl DirOtterNativeApp {
 
     fn select_all_safe_cleanup_items(&mut self, category: CleanupCategory) {
         for item in self.cleanup_items_for_category(category) {
-            if item.risk != RiskLevel::High {
+            if item.risk == RiskLevel::Low {
                 self.cleanup.selected_paths.insert(item.target.path.clone());
             }
         }
@@ -995,6 +975,7 @@ impl DirOtterNativeApp {
         }
         .to_string();
         self.queue_cleanup_delete(CleanupDeleteRequest {
+            category,
             label,
             targets: selected_targets,
             estimated_bytes,
@@ -1013,6 +994,7 @@ impl DirOtterNativeApp {
             .map(|item| item.target.clone())
             .collect();
         self.queue_cleanup_delete(CleanupDeleteRequest {
+            category: CleanupCategory::Cache,
             label: self.t("一键清理缓存", "Quick Cache Cleanup").to_string(),
             estimated_bytes: analysis.quick_clean_bytes,
             targets,
@@ -1540,6 +1522,23 @@ impl DirOtterNativeApp {
     fn delete_feedback_message(&self) -> Option<(String, String, bool)> {
         let report = self.execution_report.as_ref()?;
         let item = report.items.first()?;
+        let removed_bytes: u64 = report.items.iter().map(|item| item.removed_bytes).sum();
+        if removed_bytes > 0 {
+            let title = if report.failed > 0 {
+                self.t("部分项目已处理", "Cleanup Partially Completed")
+            } else {
+                self.t("删除已执行", "Delete executed")
+            };
+            return Some((
+                title.to_string(),
+                format!(
+                    "{} · {}",
+                    self.t("已永久删除", "Deleted Permanently"),
+                    format_bytes(removed_bytes)
+                ),
+                report.failed == 0,
+            ));
+        }
         if report.succeeded > 0 && report.failed == 0 {
             return Some(match report.mode {
                 ExecutionMode::RecycleBin => (
@@ -1579,7 +1578,13 @@ impl DirOtterNativeApp {
                     true,
                 ),
             });
-        } else if report.succeeded > 0 && report.failed > 0 {
+        } else if report.failed > 0
+            && (report.succeeded > 0
+                || report
+                    .items
+                    .iter()
+                    .any(|item| !item.removed_paths.is_empty()))
+        {
             return Some((
                 self.t("部分项目已处理", "Cleanup Partially Completed")
                     .to_string(),
@@ -1748,15 +1753,27 @@ impl DirOtterNativeApp {
         self.completed_top_dirs = top_dirs;
     }
 
+    fn can_release_system_memory(&self) -> bool {
+        !self.system_memory_release_active()
+            && !self.scan_active()
+            && !self.delete_active()
+            && self.queued_delete.is_none()
+            && !self.result_store_load_active()
+            && self.duplicate_scan_session.is_none()
+    }
+
     fn start_system_memory_release(&mut self) {
-        if self.memory_release_session.is_some() {
+        if !self.can_release_system_memory() {
             return;
         }
 
-        self.trim_transient_runtime_memory();
+        let cached_store = self.take_idle_memory();
         self.maintenance_feedback = None;
         self.last_system_memory_release = None;
-        self.memory_release_session = Some(start_memory_release_session(self.egui_ctx.clone()));
+        self.memory_release_session = Some(start_memory_release_session(
+            self.egui_ctx.clone(),
+            cached_store,
+        ));
     }
 
     fn process_memory_release_events(&mut self) {
@@ -1768,36 +1785,18 @@ impl DirOtterNativeApp {
         };
 
         self.memory_release_session = None;
-        self.refresh_memory_status();
-        if matches!(self.page, Page::Diagnostics) {
-            self.refresh_diagnostics();
-        }
+        self.last_auto_memory_release_at = Some(Instant::now());
         match result {
             Ok(report) => {
                 self.last_system_memory_release = Some(report);
-                let freed_bytes = report.available_phys_delta();
-                let mut message = format!(
-                    "{} {}",
-                    self.t(
-                        "系统可用内存增加约",
-                        "System free memory increased by about"
+                self.set_maintenance_feedback(
+                    format!(
+                        "{}  {}",
+                        self.t("可用内存", "Available RAM"),
+                        Self::memory_change(&report)
                     ),
-                    format_bytes(freed_bytes)
+                    true,
                 );
-                message.push_str(&format!(
-                    "  |  {} {}  |  {} {}",
-                    self.t("已收缩进程", "Trimmed processes"),
-                    report.trimmed_process_count,
-                    self.t("扫描候选", "Scanned candidates"),
-                    report.scanned_process_count
-                ));
-                if report.trimmed_system_file_cache {
-                    message.push_str(&format!(
-                        "  |  {}",
-                        self.t("已裁剪系统文件缓存", "System file cache trimmed")
-                    ));
-                }
-                self.set_maintenance_feedback(message, true);
             }
             Err(err) => self.set_maintenance_feedback(
                 format!(
@@ -1807,6 +1806,11 @@ impl DirOtterNativeApp {
                 ),
                 false,
             ),
+        }
+        if matches!(self.page, Page::Diagnostics) {
+            self.refresh_diagnostics();
+        } else {
+            self.refresh_memory_status();
         }
     }
 
@@ -1818,7 +1822,11 @@ impl DirOtterNativeApp {
     }
 
     fn queue_delete_for_target(&mut self, target: SelectedTarget, mode: ExecutionMode) {
-        let origin = self.selection_origin();
+        let origin = if mode == ExecutionMode::FastPurge && self.can_fast_purge_target(&target) {
+            SelectionOrigin::CacheCleanup
+        } else {
+            self.selection_origin()
+        };
         self.queue_delete_request(Self::delete_request_for_target(target, origin), mode);
     }
 
@@ -1848,7 +1856,11 @@ impl DirOtterNativeApp {
                     (
                         target.path.to_string(),
                         target.size_bytes,
-                        self.risk_for_path(target.path.as_ref()),
+                        if request.selection_origin == SelectionOrigin::CacheCleanup {
+                            Self::cleanup_risk_for_path(&target.path, CleanupCategory::Cache)
+                        } else {
+                            self.risk_for_path(&target.path)
+                        },
                     )
                 })
                 .collect(),
@@ -1890,20 +1902,41 @@ impl DirOtterNativeApp {
         };
 
         let report = payload.report;
-        if report.succeeded > 0 {
-            let mut succeeded_targets: Vec<_> = payload
-                .request
-                .targets
-                .iter()
-                .filter(|target| {
-                    report
-                        .items
-                        .iter()
-                        .any(|item| item.success && item.path == target.path.as_ref())
-                })
-                .cloned()
-                .collect();
-            succeeded_targets.sort_by(|a, b| b.path.len().cmp(&a.path.len()));
+        let cache_cleanup = payload.request.selection_origin == SelectionOrigin::CacheCleanup;
+        let mut succeeded_targets = Vec::new();
+        for item in &report.items {
+            if item.success
+                || (cache_cleanup && item.failure_kind == Some(ActionFailureKind::Missing))
+            {
+                if let Some(target) = payload
+                    .request
+                    .targets
+                    .iter()
+                    .find(|t| t.path.as_ref() == item.path)
+                {
+                    succeeded_targets.push(target.clone());
+                }
+                continue;
+            }
+            // A locked child does not undo removals of its siblings. Replay these
+            // exact paths when the scan is reloaded from its original snapshot.
+            for (path, is_dir, bytes) in &item.removed_paths {
+                succeeded_targets.push(SelectedTarget {
+                    node_id: None,
+                    name: "".into(),
+                    path: path.as_str().into(),
+                    size_bytes: *bytes,
+                    kind: if *is_dir {
+                        NodeKind::Dir
+                    } else {
+                        NodeKind::File
+                    },
+                    file_count: u64::from(!is_dir),
+                    dir_count: u64::from(*is_dir),
+                });
+            }
+        }
+        if !succeeded_targets.is_empty() {
             self.result_store_load_session = None;
             if let Some(source) = self.scan_result_source.as_mut() {
                 source
@@ -1931,6 +1964,7 @@ impl DirOtterNativeApp {
                     mode: session_snapshot.mode,
                     succeeded_count: report.succeeded,
                     failed_count: report.failed,
+                    show_failures: cache_cleanup && report.failed > 0,
                     report,
                     succeeded_targets,
                     summary: self.summary.clone(),
@@ -1949,7 +1983,7 @@ impl DirOtterNativeApp {
         } else {
             self.status = AppStatus::DeleteFailed;
         }
-        self.set_execution_failure_details_open(false);
+        self.set_execution_failure_details_open(cache_cleanup && report.failed > 0);
         self.execution_report = Some(report);
         self.delete_session = None;
         self.refresh_diagnostics();
@@ -1978,12 +2012,18 @@ impl DirOtterNativeApp {
         self.apply_cleanup_analysis(payload.cleanup_analysis);
         self.reset_duplicate_review();
         self.selection = SelectionState::default();
-        self.status = if payload.report.succeeded > 0 {
+        self.status = if payload.report.succeeded > 0
+            || payload
+                .report
+                .items
+                .iter()
+                .any(|item| item.removed_bytes > 0)
+        {
             AppStatus::DeleteExecuted
         } else {
             AppStatus::DeleteFailed
         };
-        self.set_execution_failure_details_open(false);
+        self.set_execution_failure_details_open(payload.show_failures);
         self.execution_report = Some(payload.report);
         self.delete_finalize_session = None;
         self.refresh_diagnostics();
@@ -2166,7 +2206,27 @@ impl DirOtterNativeApp {
         })
     }
 
-    fn trim_transient_runtime_memory(&mut self) {
+    // The recent files and errors are user-visible results. Only discard spare
+    // capacity and an index that can be reconstructed from this session's snapshot.
+    fn take_idle_memory(&mut self) -> Option<NodeStore> {
+        self.pending_batch_events.shrink_to_fit();
+        self.pending_snapshots.shrink_to_fit();
+        self.live_files.shrink_to_fit();
+        self.errors.shrink_to_fit();
+        if self.store.is_none()
+            || self.result_store_is_in_active_use()
+            || !self.scan_result_source.as_ref().is_some_and(|source| {
+                source.snapshot_saved && self.cache.has_snapshot(&source.root)
+            })
+        {
+            return None;
+        }
+        self.selection.selected_node = None;
+        self.reset_duplicate_prep();
+        self.store.take()
+    }
+
+    fn clear_runtime_results(&mut self) {
         self.pending_batch_events.clear();
         self.pending_batch_events.shrink_to_fit();
         self.pending_snapshots.clear();
@@ -2240,6 +2300,7 @@ impl DirOtterNativeApp {
 
     fn can_reload_result_store_from_cache(&self) -> bool {
         self.store.is_none()
+            && !self.duplicates.review_completed
             && self
                 .scan_result_source
                 .as_ref()
@@ -2322,7 +2383,7 @@ impl DirOtterNativeApp {
     }
 
     fn maybe_auto_release_memory(&mut self) {
-        if self.scan_active() || self.delete_active() || self.result_store_is_in_active_use() {
+        if !self.can_release_system_memory() || self.result_store_is_in_active_use() {
             return;
         }
         if self.last_user_activity.elapsed() < Duration::from_secs(IDLE_MEMORY_RELEASE_SECS) {
@@ -2338,14 +2399,18 @@ impl DirOtterNativeApp {
             return;
         }
 
-        self.trim_transient_runtime_memory();
-        if matches!(self.status, AppStatus::Completed) {
+        drop(self.take_idle_memory());
+        if matches!(self.status, AppStatus::Completed)
+            && !self.duplicates.review_completed
+            && self.store.is_some()
+        {
             let _ = self.release_result_store_to_snapshot();
         }
         let _ = dirotter_platform::trim_process_memory();
-        self.refresh_memory_status();
         if matches!(self.page, Page::Diagnostics) {
             self.refresh_diagnostics();
+        } else {
+            self.refresh_memory_status();
         }
         self.last_auto_memory_release_at = Some(Instant::now());
     }
@@ -2399,7 +2464,7 @@ impl DirOtterNativeApp {
         let before_process = dirotter_platform::process_memory_stats().ok();
         self.result_store_load_session = None;
         self.missing_result_store_root = None;
-        self.trim_transient_runtime_memory();
+        self.clear_runtime_results();
         self.completed_top_files.clear();
         self.completed_top_files.shrink_to_fit();
         self.completed_top_dirs.clear();
@@ -2408,9 +2473,6 @@ impl DirOtterNativeApp {
         self.execution_report = None;
         self.explorer_feedback = None;
         self.selection = SelectionState::default();
-        self.errors.clear();
-        self.errors.shrink_to_fit();
-        let snapshot_saved = self.save_snapshot_before_memory_release();
         self.store = None;
         self.scan_result_source = None;
         self.summary = ScanSummary::default();
@@ -2420,7 +2482,6 @@ impl DirOtterNativeApp {
         self.reset_duplicate_review();
         self.reset_duplicate_prep();
         let trimmed = dirotter_platform::trim_process_memory();
-        self.refresh_memory_status();
         self.refresh_diagnostics();
         let reclaimed = before_process
             .zip(self.process_memory)
@@ -2447,13 +2508,6 @@ impl DirOtterNativeApp {
                         )
                         .as_str(),
                     );
-                }
-                if snapshot_saved {
-                    message.push(' ');
-                    message.push_str(self.t(
-                        "已先写入当前会话的临时快照，可在需要时重新载入结果。",
-                        "A disk snapshot was saved first, so the result can be reloaded later.",
-                    ));
                 }
                 self.set_maintenance_feedback(message, true);
             }
@@ -2810,6 +2864,16 @@ impl DirOtterNativeApp {
     }
 
     fn ui_dashboard(&mut self, ui: &mut egui::Ui) {
+        if self
+            .execution_report
+            .as_ref()
+            .is_some_and(|report| report.items.iter().any(|item| item.removed_bytes > 0))
+        {
+            if let Some((title, message, _)) = self.delete_feedback_message() {
+                tone_banner(ui, &title, &message);
+                ui.add_space(10.0);
+            }
+        }
         dashboard::ui_dashboard(self, ui);
     }
 
@@ -3191,10 +3255,7 @@ impl DirOtterNativeApp {
                         ui.add_space(6.0);
                         stacked_stat_block(
                             ui,
-                            self.t(
-                                "系统可用内存增加约",
-                                "System free memory increased by about",
-                            ),
+                            self.t("可用内存", "Available RAM"),
                             delta,
                             memory_status_view
                                 .release_delta_hint
@@ -3486,16 +3547,17 @@ impl DirOtterNativeApp {
             }
             CleanupDetailsAction::ToggleTarget { path, checked } => {
                 if checked {
+                    self.select_path(&path, SelectionSource::Table);
                     self.cleanup.selected_paths.insert(path);
                 } else {
                     self.cleanup.selected_paths.remove(path.as_ref());
                 }
             }
             CleanupDetailsAction::FocusTarget(target) => {
-                if let Some(node_id) = target.node_id {
-                    self.select_node(node_id, SelectionSource::Table);
-                } else {
-                    self.select_path(target.path.as_ref(), SelectionSource::Table);
+                self.select_path(&target.path, SelectionSource::Table);
+                self.clear_selected_cleanup_items(category);
+                if Self::cleanup_risk_for_path(&target.path, category) != RiskLevel::High {
+                    self.cleanup.selected_paths.insert(target.path);
                 }
             }
             CleanupDetailsAction::SelectAllSafe => self.select_all_safe_cleanup_items(category),
@@ -3534,11 +3596,16 @@ impl DirOtterNativeApp {
     ) {
         match action {
             CleanupDeleteConfirmAction::Confirm => {
+                self.cleanup.detail_category = None;
                 self.queue_delete_request(
                     DeleteRequestScope {
                         label: request.label,
                         targets: request.targets,
-                        selection_origin: SelectionOrigin::Manual,
+                        selection_origin: if request.category == CleanupCategory::Cache {
+                            SelectionOrigin::CacheCleanup
+                        } else {
+                            SelectionOrigin::Manual
+                        },
                     },
                     request.mode,
                 );
@@ -3572,7 +3639,7 @@ impl DirOtterNativeApp {
         let mut keep_open = true;
         let mut actions = Vec::new();
         let screen_size = ctx.input(|i| i.screen_rect().size());
-        egui::Window::new(self.t("一键清理确认", "Confirm Cleanup"))
+        egui::Window::new(&request.label)
             .collapsible(false)
             .resizable(true)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
@@ -4099,6 +4166,8 @@ impl eframe::App for DirOtterNativeApp {
             || self.duplicate_scan_session.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(50));
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(MEMORY_STATUS_REFRESH_MS));
         }
 
         egui::TopBottomPanel::top("top_bar")
@@ -4171,7 +4240,9 @@ impl eframe::App for DirOtterNativeApp {
                 }
             });
 
-        self.ui_cleanup_details_window(ctx);
+        if self.cleanup.pending_delete.is_none() {
+            self.ui_cleanup_details_window(ctx);
+        }
         self.ui_execution_failure_details_dialog(ctx);
         self.ui_cleanup_delete_confirm_dialog(ctx);
         self.ui_duplicate_delete_confirm_dialog(ctx);
@@ -5223,7 +5294,7 @@ mod ui_tests {
         for path in [
             "c:\\Users\\Carter\\AppData\\Local\\Microsoft\\Windows\\INetCache",
             "c:\\Users\\Carter\\AppData\\Local\\Packages\\app\\LocalCache",
-            "c:\\repo\\.cache\\webpack",
+            "c:\\Users\\Carter\\AppData\\Roaming\\douyin\\Cache",
             "c:\\repo\\pkg\\__pycache__",
         ] {
             assert_eq!(
@@ -5546,6 +5617,12 @@ mod ui_tests {
     #[test]
     fn recent_multilingual_patch_keys_do_not_fall_back_to_english() {
         let keys = [
+            "Click a path to select just that item, or use the checkboxes to select several. Red items can only be inspected.",
+            "Only the contents of cache folders are removed. Files in use may remain. This bypasses the recycle bin.",
+            "Available RAM",
+            "DirOtter working set",
+            "Clear results and trim DirOtter memory",
+            "Trims DirOtter first. Under memory pressure, it also trims large background processes in this session. The system file cache is only trimmed on a Windows low-memory signal.",
             "Scan Strategy",
             "Default strategy is enough for normal cleanup. Open advanced pacing only for huge folders, external drives, or stress testing.",
             "Advanced scan pacing",
@@ -6007,7 +6084,7 @@ mod ui_tests {
         let cache_target = SelectedTarget {
             node_id: None,
             name: Arc::from("Cache"),
-            path: Arc::from("c:\\users\\carter\\appdata\\local\\temp\\edge\\cache"),
+            path: Arc::from("c:\\users\\carter\\appdata\\local\\edge\\cache"),
             size_bytes: 1024,
             kind: NodeKind::Dir,
             file_count: 0,
@@ -6173,7 +6250,7 @@ mod ui_tests {
 
         let analysis = DirOtterNativeApp::build_cleanup_analysis(&store);
         assert!(analysis.reclaimable_bytes >= (512 + 2048) * 1024 * 1024);
-        assert_eq!(analysis.quick_clean_bytes, 512 * 1024 * 1024);
+        assert_eq!(analysis.quick_clean_bytes, 0);
         assert!(analysis
             .categories
             .iter()
@@ -6192,7 +6269,7 @@ mod ui_tests {
     }
 
     #[test]
-    fn cleanup_risk_rules_keep_cache_safe_but_appdata_non_cache_warning() {
+    fn cleanup_risk_rules_keep_loose_temp_files_and_appdata_non_cache_warning() {
         let cache_category = DirOtterNativeApp::cleanup_category_for_path(
             "c:\\Users\\Carter\\AppData\\Local\\Temp\\cache.bin",
             NodeKind::File,
@@ -6201,8 +6278,8 @@ mod ui_tests {
             "c:\\Users\\Carter\\AppData\\Local\\Temp\\cache.bin",
             cache_category,
         );
-        assert_eq!(cache_category, CleanupCategory::Cache);
-        assert_eq!(cache_risk, RiskLevel::Low);
+        assert_eq!(cache_category, CleanupCategory::Other);
+        assert_eq!(cache_risk, RiskLevel::Medium);
 
         let installer_category = DirOtterNativeApp::cleanup_category_for_path(
             "c:\\Users\\Carter\\AppData\\Roaming\\installer.msi",
@@ -6268,7 +6345,7 @@ mod ui_tests {
                 (
                     r"C:\資料\cache",
                     CleanupCategory::Cache,
-                    RiskLevel::Low,
+                    RiskLevel::Medium,
                     5 * GIB
                 ),
                 (
@@ -6280,13 +6357,173 @@ mod ui_tests {
                 (
                     r"C:\資料\CACHE\case.mkv",
                     CleanupCategory::Cache,
-                    RiskLevel::Low,
+                    RiskLevel::Medium,
                     2 * GIB
                 ),
             ]
         );
-        assert_eq!(analysis.quick_clean_bytes, 7 * GIB);
+        assert_eq!(analysis.quick_clean_bytes, 0);
         assert_eq!(analysis.reclaimable_bytes, 11 * GIB);
+    }
+
+    #[test]
+    fn cleanup_details_use_only_current_checks_and_show_every_recommendation() {
+        let mut app = make_test_app();
+        let mut store = NodeStore::default();
+        for i in 0..60 {
+            let path = format!(r"C:\Users\A\AppData\Local\app{i}\Cache");
+            let dir = store.add_node(None, "Cache".into(), path.clone(), NodeKind::Dir, 0);
+            store.add_node(
+                Some(dir),
+                "x".into(),
+                format!(r"{path}\x"),
+                NodeKind::File,
+                MIN_CACHE_DIR_BYTES,
+            );
+        }
+        store.rollup();
+        app.apply_cleanup_analysis(Some(cleanup::build_cleanup_analysis(&store)));
+        let category = CleanupCategory::Cache;
+        let items = app.cleanup_items_for_category(category);
+        assert_eq!(items.len(), 60);
+        assert_eq!(app.selected_cleanup_totals(category), (0, 0));
+        app.execute_recommended_boost();
+        assert_eq!(app.cleanup.pending_delete.take().unwrap().targets.len(), 60);
+        app.handle_cleanup_details_action(category, CleanupDetailsAction::SelectAllSafe);
+        app.handle_cleanup_details_action(
+            category,
+            CleanupDetailsAction::FocusTarget(items[52].target.clone()),
+        );
+        assert_eq!(
+            app.selected_cleanup_totals(category),
+            (1, MIN_CACHE_DIR_BYTES)
+        );
+        assert_eq!(app.selected_target().unwrap().path, items[52].target.path);
+        app.handle_cleanup_details_action(
+            category,
+            CleanupDetailsAction::ToggleTarget {
+                path: items[4].target.path.clone(),
+                checked: true,
+            },
+        );
+        app.handle_cleanup_details_action(
+            category,
+            CleanupDetailsAction::ToggleTarget {
+                path: items[52].target.path.clone(),
+                checked: false,
+            },
+        );
+        assert_eq!(app.selected_target().unwrap().path, items[4].target.path);
+        for (action, mode) in [
+            (
+                CleanupDetailsAction::TriggerPrimary,
+                ExecutionMode::FastPurge,
+            ),
+            (
+                CleanupDetailsAction::TriggerPermanent,
+                ExecutionMode::Permanent,
+            ),
+        ] {
+            app.handle_cleanup_details_action(category, action);
+            let request = app.cleanup.pending_delete.take().unwrap();
+            assert_eq!(request.mode, mode);
+            assert_eq!(request.targets.len(), 1);
+            assert_eq!(request.targets[0].path, items[4].target.path);
+            assert_eq!(request.estimated_bytes, MIN_CACHE_DIR_BYTES);
+            app.handle_cleanup_delete_confirm_action(request, CleanupDeleteConfirmAction::Close);
+            assert!(app.queued_delete.is_none());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cleanup_locked_cache_updates_scan_snapshot_and_retries_only_the_remainder() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut app = make_test_app();
+        let root = std::env::temp_dir().join(format!("cleanup-ui-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let cache = root.join("app").join("Temp");
+        let other = root.join("other").join("Temp");
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let locked = cache.join("locked.bin");
+        let free = cache.join("free.bin");
+        let keep = other.join("keep.bin");
+        for file in [&locked, &free, &keep] {
+            fs::File::create(file)
+                .unwrap()
+                .set_len(MIN_CACHE_DIR_BYTES)
+                .unwrap();
+        }
+        app.root_input = root.display().to_string();
+        app.start_scan();
+        finish_test_scan(&mut app);
+        assert!(app.store.is_none());
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&locked)
+            .unwrap();
+        let category = CleanupCategory::Cache;
+        app.select_all_safe_cleanup_items(category);
+        assert_eq!(app.selected_cleanup_totals(category), (0, 0));
+        let clean = |app: &mut DirOtterNativeApp, action| {
+            let item = app
+                .cleanup_items_for_category(category)
+                .into_iter()
+                .find(|item| item.target.path.as_ref() == cache.to_str().unwrap())
+                .unwrap();
+            app.handle_cleanup_details_action(
+                category,
+                CleanupDetailsAction::FocusTarget(item.target),
+            );
+            app.handle_cleanup_details_action(category, action);
+            let request = app.cleanup.pending_delete.take().unwrap();
+            app.handle_cleanup_delete_confirm_action(request, CleanupDeleteConfirmAction::Confirm);
+            app.process_queued_delete();
+            wait_for_test_task(|| {
+                app.process_delete_events();
+                app.process_delete_finalize_events();
+                !app.delete_active()
+            });
+        };
+        clean(&mut app, CleanupDetailsAction::TriggerPrimary);
+        assert!(!free.exists());
+        assert!(locked.exists() && keep.exists());
+        assert!(app.execution_failure_details_open());
+        assert!(app.delete_feedback_message().unwrap().1.contains("16.0 MB"));
+        assert_eq!(app.summary.bytes_observed, 2 * MIN_CACHE_DIR_BYTES);
+        assert!(app.completed_top_dirs.iter().any(|(path, bytes)| {
+            path.as_ref() == cache.to_str().unwrap() && *bytes == MIN_CACHE_DIR_BYTES
+        }));
+        assert_eq!(app.cleanup_items_for_category(category).len(), 2);
+        assert!(app
+            .cleanup_items_for_category(category)
+            .iter()
+            .all(|item| item.target.size_bytes == MIN_CACHE_DIR_BYTES));
+        app.page = Page::Duplicates;
+        app.begin_result_store_load_if_needed();
+        wait_for_test_task(|| {
+            app.process_result_store_load_events();
+            !app.result_store_load_active()
+        });
+        assert!(!app
+            .store
+            .as_ref()
+            .unwrap()
+            .path_index
+            .contains_key(free.to_str().unwrap()));
+        drop(lock);
+        clean(&mut app, CleanupDetailsAction::TriggerPermanent);
+        assert!(cache.is_dir() && !locked.exists() && keep.exists());
+        assert!(app.delete_feedback_message().unwrap().1.contains("16.0 MB"));
+        assert_eq!(app.summary.bytes_observed, MIN_CACHE_DIR_BYTES);
+        assert_eq!(app.cleanup_items_for_category(category).len(), 1);
+        app.start_scan();
+        finish_test_scan(&mut app);
+        assert_eq!(app.summary.bytes_observed, MIN_CACHE_DIR_BYTES);
+        assert_eq!(app.cleanup_items_for_category(category).len(), 1);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -6304,6 +6541,7 @@ mod ui_tests {
             })
             .collect();
         let request = CleanupDeleteRequest {
+            category: CleanupCategory::Cache,
             label: "Fast cleanup".into(),
             targets,
             estimated_bytes: 28 * 1024,
@@ -6324,6 +6562,7 @@ mod ui_tests {
     fn cleanup_confirmation_makes_permanent_delete_explicit() {
         let app = make_test_app();
         let request = CleanupDeleteRequest {
+            category: CleanupCategory::Archive,
             label: "Delete Selected Permanently".into(),
             targets: vec![SelectedTarget {
                 node_id: None,
@@ -6359,6 +6598,8 @@ mod ui_tests {
             failed: 2,
             items: vec![
                 dirotter_actions::ExecutionResultItem {
+                    removed_paths: Vec::new(),
+                    removed_bytes: 0,
                     path: "d:\\cache\\ok.tmp".into(),
                     success: true,
                     message: "staged for background purge".into(),
@@ -6369,6 +6610,8 @@ mod ui_tests {
                     path_kind: Some("file".into()),
                 },
                 dirotter_actions::ExecutionResultItem {
+                    removed_paths: Vec::new(),
+                    removed_bytes: 0,
                     path: "d:\\cache\\locked.tmp".into(),
                     success: false,
                     message: "execute failed after 3 attempt(s): Io".into(),
@@ -6379,6 +6622,8 @@ mod ui_tests {
                     path_kind: Some("file".into()),
                 },
                 dirotter_actions::ExecutionResultItem {
+                    removed_paths: Vec::new(),
+                    removed_bytes: 0,
                     path: "d:\\cache\\protected.tmp".into(),
                     success: false,
                     message: "validation failed: Protected".into(),
@@ -6484,6 +6729,8 @@ mod ui_tests {
         let items: Vec<_> = outcomes
             .into_iter()
             .map(|(target, success)| dirotter_actions::ExecutionResultItem {
+                removed_paths: Vec::new(),
+                removed_bytes: 0,
                 path: target.path.to_string(),
                 success,
                 message: String::new(),
@@ -6673,6 +6920,101 @@ mod ui_tests {
     }
 
     #[test]
+    fn memory_release_preserves_review_errors_and_recent_files() {
+        let mut app = make_test_app();
+        app.root_input = create_test_scan_root(app.cache.session_root().join("memory-review"));
+        app.start_scan();
+        finish_test_scan(&mut app);
+        assert!(app.ensure_store_loaded_from_cache());
+        app.apply_duplicate_groups(Vec::new());
+        app.live_files = vec![("example.bin".into(), 64)];
+        app.errors.push(ScanErrorRecord {
+            path: "unreadable".into(),
+            reason: "denied".into(),
+            kind: ErrorKind::User,
+        });
+        app.diagnostics_json = "diagnostics".into();
+        let selected = app.completed_top_files[0].0.clone();
+        app.select_path(&selected, SelectionSource::Table);
+        assert!(app.take_idle_memory().is_some());
+        assert!(app.store.is_none());
+        assert!(app.duplicates.review_completed);
+        assert!(!app.can_reload_result_store_from_cache());
+        assert_eq!(
+            app.selection.selected_path.as_deref(),
+            Some(selected.as_ref())
+        );
+        assert_eq!(app.summary.bytes_observed, 64);
+        assert_eq!(app.completed_top_files[0].0, selected);
+        assert_eq!(app.live_files.len(), 1);
+        assert_eq!(app.errors.len(), 1);
+        assert_eq!(app.diagnostics_json, "diagnostics");
+        app.reset_duplicate_review();
+        assert!(app.can_reload_result_store_from_cache());
+        assert!(app.ensure_store_loaded_from_cache());
+        assert_eq!(app.summary.bytes_observed, 64);
+    }
+
+    #[test]
+    fn memory_release_keeps_unsaved_results_and_blocks_busy_tasks() {
+        let mut app = make_test_app();
+        app.store = Some(NodeStore::default());
+        app.scan_result_source = Some(ScanResultSource {
+            root: app.root_input.clone(),
+            snapshot_saved: true,
+            deleted_targets: Vec::new(),
+        });
+        assert!(app.take_idle_memory().is_none());
+        assert!(app.store.is_some());
+        app.duplicate_scan_session = Some(controller::DuplicateScanSession {
+            relay: Arc::new(Mutex::new(controller::DuplicateScanRelayState::default())),
+        });
+        assert!(!app.inspector_actions_view_model(None).can_release_memory);
+        app.start_system_memory_release();
+        assert!(!app.system_memory_release_active());
+        assert!(app.store.is_some());
+    }
+
+    #[test]
+    fn memory_release_displays_actual_signed_change_and_process_samples() {
+        let mut app = make_test_app();
+        for (after, expected) in [(1024, "−1.0 KB"), (2048, "0 B"), (3072, "+1.0 KB")] {
+            let report = dirotter_platform::SystemMemoryReleaseReport {
+                before_working_set_bytes: Some(4096),
+                after_working_set_bytes: Some(2048),
+                before_available_phys_bytes: 2048,
+                after_available_phys_bytes: after,
+                before_memory_load_percent: 71,
+                after_memory_load_percent: 70,
+                trimmed_current_process: true,
+                trimmed_process_count: 0,
+                scanned_process_count: 0,
+                trimmed_system_file_cache: false,
+            };
+            app.memory_release_session = Some(controller::MemoryReleaseSession {
+                relay: Arc::new(Mutex::new(controller::MemoryReleaseRelayState {
+                    finished: Some(Ok(report)),
+                })),
+            });
+            assert!(!app.can_release_system_memory());
+            app.process_memory_release_events();
+            let view = app.inspector_memory_status_view_model();
+            assert_eq!(view.release_delta_value.as_deref(), Some(expected));
+            assert!(view
+                .release_delta_hint
+                .unwrap()
+                .contains("DirOtter working set 4.0 KB → 2.0 KB"));
+            assert!(app
+                .maintenance_feedback
+                .as_ref()
+                .unwrap()
+                .0
+                .contains(expected));
+            assert!(app.can_release_system_memory());
+        }
+    }
+
+    #[test]
     fn auto_release_skips_duplicate_page_even_under_memory_pressure() {
         let mut app = make_test_app();
         let mut store = NodeStore::default();
@@ -6742,6 +7084,8 @@ mod ui_tests {
             succeeded: 0,
             failed: 1,
             items: vec![dirotter_actions::ExecutionResultItem {
+                removed_paths: Vec::new(),
+                removed_bytes: 0,
                 path: "d:\\very\\long\\path\\that\\should\\stay\\fully\\visible\\locked.tmp".into(),
                 success: false,
                 message: "execute failed after 3 attempt(s): Io".into(),
@@ -6788,6 +7132,8 @@ mod ui_tests {
             succeeded: 0,
             failed: 1,
             items: vec![dirotter_actions::ExecutionResultItem {
+                removed_paths: Vec::new(),
+                removed_bytes: 0,
                 path: "d:\\cache\\locked.tmp".into(),
                 success: false,
                 message: "execute failed after 3 attempt(s): Io".into(),

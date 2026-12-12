@@ -33,11 +33,11 @@ pub(super) fn ui_diagnostics(app: &mut DirOtterNativeApp, ui: &mut egui::Ui) {
             |ui| {
                 ui.horizontal_wrapped(|ui| {
                     if ui
-                        .add_enabled_ui(!app.scan_active() && !app.delete_active(), |ui| {
+                        .add_enabled_ui(app.can_release_system_memory(), |ui| {
                             sized_button(
                                 ui,
-                                220.0,
-                                app.t("优化 DirOtter 内存占用", "Optimize DirOtter Memory"),
+                                280.0,
+                                app.t("清空结果并收缩 DirOtter 工作集", "Clear results and trim DirOtter memory"),
                             )
                         })
                         .inner

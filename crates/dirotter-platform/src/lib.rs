@@ -58,6 +58,8 @@ pub struct SystemMemoryStats {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct SystemMemoryReleaseReport {
+    pub before_working_set_bytes: Option<u64>,
+    pub after_working_set_bytes: Option<u64>,
     pub before_available_phys_bytes: u64,
     pub after_available_phys_bytes: u64,
     pub before_memory_load_percent: u32,
@@ -139,7 +141,7 @@ pub fn trim_process_memory() -> Result<(), PlatformError> {
     if ok == 0 {
         Err(PlatformError::new(
             PlatformErrorKind::System,
-            "EmptyWorkingSet failed",
+            format!("EmptyWorkingSet: {}", std::io::Error::last_os_error()),
         ))
     } else {
         Ok(())
@@ -148,17 +150,37 @@ pub fn trim_process_memory() -> Result<(), PlatformError> {
 
 #[cfg(target_os = "windows")]
 pub fn release_system_memory() -> Result<SystemMemoryReleaseReport, PlatformError> {
+    release_memory_with(
+        trim_interactive_process_working_sets,
+        trim_system_file_cache,
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn release_memory_with(
+    trim_background: impl FnOnce(SystemMemoryStats) -> (u32, u32),
+    trim_cache: impl FnOnce() -> Result<bool, PlatformError>,
+) -> Result<SystemMemoryReleaseReport, PlatformError> {
     let before = system_memory_stats()?;
-    let trimmed_current_process = trim_process_memory().is_ok();
-    let (scanned_process_count, trimmed_process_count) = trim_interactive_process_working_sets();
-    let trimmed_system_file_cache = trim_system_file_cache().unwrap_or(false);
+    let before_working_set_bytes = process_memory_stats().ok().map(|m| m.working_set_bytes);
+    let current = trim_process_memory();
+    let (scanned_process_count, trimmed_process_count) = trim_background(system_memory_stats()?);
+    let trimmed_system_file_cache =
+        system_memory_stats()?.low_memory_signal == Some(true) && trim_cache()?;
+    if trimmed_process_count == 0 && !trimmed_system_file_cache {
+        current.as_ref().map_err(Clone::clone)?;
+    }
+    // Measure after the worker and UI have had a chance to fault active pages back in.
+    std::thread::sleep(std::time::Duration::from_millis(350));
     let after = system_memory_stats()?;
     Ok(SystemMemoryReleaseReport {
+        before_working_set_bytes,
+        after_working_set_bytes: process_memory_stats().ok().map(|m| m.working_set_bytes),
         before_available_phys_bytes: before.available_phys_bytes,
         after_available_phys_bytes: after.available_phys_bytes,
         before_memory_load_percent: before.memory_load_percent,
         after_memory_load_percent: after.memory_load_percent,
-        trimmed_current_process,
+        trimmed_current_process: current.is_ok(),
         trimmed_process_count,
         scanned_process_count,
         trimmed_system_file_cache,
@@ -281,14 +303,47 @@ pub fn release_system_memory() -> Result<SystemMemoryReleaseReport, PlatformErro
 }
 
 #[cfg(target_os = "windows")]
-const PROCESS_TRIM_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
-#[cfg(target_os = "windows")]
-const PROCESS_TRIM_LIMIT: usize = 12;
+fn process_trim_policy(memory: SystemMemoryStats) -> (usize, u64) {
+    const MIB: u64 = 1024 * 1024;
+    // Avoid forcing large numbers of pages back into memory on the next app switch.
+    if memory.low_memory_signal == Some(true) {
+        return (12, 64 * MIB);
+    }
+    match memory.memory_load_percent {
+        95.. => (12, 64 * MIB),
+        85.. => (6, 128 * MIB),
+        70.. => (3, 256 * MIB),
+        _ => (0, 0),
+    }
+}
 
 #[cfg(target_os = "windows")]
-fn trim_interactive_process_working_sets() -> (u32, u32) {
+fn memory_pressure_eased(before: SystemMemoryStats, now: SystemMemoryStats) -> bool {
+    now.low_memory_signal != Some(true)
+        && (process_trim_policy(now).0 < process_trim_policy(before).0
+            || before
+                .memory_load_percent
+                .saturating_sub(now.memory_load_percent)
+                >= 3)
+}
+
+#[cfg(target_os = "windows")]
+fn foreground_pid() -> Option<u32> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+    let window = unsafe { GetForegroundWindow() };
+    let mut pid = 0;
+    if window.is_null() || unsafe { GetWindowThreadProcessId(window, &mut pid) } == 0 {
+        return None;
+    }
+    (pid != 0).then_some(pid)
+}
+
+#[cfg(target_os = "windows")]
+fn trim_interactive_process_working_sets(before: SystemMemoryStats) -> (u32, u32) {
     use std::mem::{size_of, zeroed};
-    use windows_sys::Win32::Foundation::CloseHandle;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::System::ProcessStatus::{
         EmptyWorkingSet, EnumProcesses, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
     };
@@ -297,12 +352,19 @@ fn trim_interactive_process_working_sets() -> (u32, u32) {
         GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
     };
 
-    #[derive(Clone, Copy)]
     struct Candidate {
         pid: u32,
+        process: OwnedHandle,
         working_set_bytes: u64,
     }
 
+    let (limit, threshold) = process_trim_policy(before);
+    if limit == 0 {
+        return (0, 0);
+    }
+    let Some(foreground) = foreground_pid() else {
+        return (0, 0);
+    };
     let current_pid = unsafe { GetCurrentProcessId() };
     let mut current_session_id = 0;
     let current_session_ok = unsafe { ProcessIdToSessionId(current_pid, &mut current_session_id) };
@@ -331,17 +393,12 @@ fn trim_interactive_process_working_sets() -> (u32, u32) {
         process_ids.resize(process_ids.len() * 2, 0);
     };
 
-    let mut candidates = Vec::new();
+    let mut candidates = Vec::with_capacity(limit + 1);
+    let mut scanned_process_count = 0;
     for pid in ids
         .into_iter()
-        .filter(|pid| *pid != 0 && *pid != current_pid)
+        .filter(|pid| *pid != 0 && *pid != current_pid && *pid != foreground)
     {
-        let mut session_id = 0;
-        let session_ok = unsafe { ProcessIdToSessionId(pid, &mut session_id) };
-        if session_ok == 0 || session_id != current_session_id {
-            continue;
-        }
-
         let process = unsafe {
             OpenProcess(
                 PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA,
@@ -352,55 +409,59 @@ fn trim_interactive_process_working_sets() -> (u32, u32) {
         if process.is_null() {
             continue;
         }
+        // Hold the original process object until use. Reopening a PID after
+        // ranking could select a different application that reused that PID.
+        let process = unsafe { OwnedHandle::from_raw_handle(process) };
+        let mut session_id = 0;
+        let session_ok = unsafe { ProcessIdToSessionId(pid, &mut session_id) };
+        if session_ok == 0 || session_id != current_session_id {
+            continue;
+        }
 
         let mut counters: PROCESS_MEMORY_COUNTERS_EX = unsafe { zeroed() };
         counters.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
         let ok = unsafe {
             GetProcessMemoryInfo(
-                process,
+                process.as_raw_handle(),
                 (&mut counters as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
                 counters.cb,
             )
         };
-        unsafe {
-            CloseHandle(process);
-        }
         if ok == 0 {
             continue;
         }
 
         let working_set_bytes = counters.WorkingSetSize as u64;
-        if working_set_bytes < PROCESS_TRIM_THRESHOLD_BYTES {
+        if working_set_bytes < threshold {
             continue;
         }
+        scanned_process_count += 1;
         candidates.push(Candidate {
             pid,
+            process,
             working_set_bytes,
         });
+        candidates.sort_unstable_by_key(|c| (std::cmp::Reverse(c.working_set_bytes), c.pid));
+        candidates.truncate(limit);
     }
 
-    candidates.sort_by(|a, b| {
-        b.working_set_bytes
-            .cmp(&a.working_set_bytes)
-            .then_with(|| a.pid.cmp(&b.pid))
-    });
-    let scanned_process_count = candidates.len() as u32;
     let mut trimmed_process_count = 0u32;
-    for candidate in candidates.into_iter().take(PROCESS_TRIM_LIMIT) {
-        let process = unsafe {
-            OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA,
-                0,
-                candidate.pid,
-            )
+    for (index, candidate) in candidates.into_iter().enumerate() {
+        if index % 2 == 0 {
+            let Ok(now) = system_memory_stats() else {
+                break;
+            };
+            if memory_pressure_eased(before, now) {
+                break;
+            }
+        }
+        let Some(foreground) = foreground_pid() else {
+            break;
         };
-        if process.is_null() {
+        if candidate.pid == foreground {
             continue;
         }
-        let ok = unsafe { EmptyWorkingSet(process) };
-        unsafe {
-            CloseHandle(process);
-        }
+        let ok = unsafe { EmptyWorkingSet(candidate.process.as_raw_handle()) };
         if ok != 0 {
             trimmed_process_count = trimmed_process_count.saturating_add(1);
         }
@@ -449,18 +510,20 @@ fn trim_system_file_cache() -> Result<bool, PlatformError> {
             Attributes: SE_PRIVILEGE_ENABLED,
         }],
     };
-    unsafe {
+    let mut previous = TOKEN_PRIVILEGES::default();
+    let mut length = 0;
+    let adjusted = unsafe {
         AdjustTokenPrivileges(
             token,
             0,
             &privileges,
-            0,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        );
-    }
+            std::mem::size_of_val(&previous) as u32,
+            &mut previous,
+            &mut length,
+        )
+    };
     let privilege_error = unsafe { GetLastError() };
-    if privilege_error != 0 {
+    if adjusted == 0 || privilege_error != 0 {
         unsafe {
             CloseHandle(token);
         }
@@ -468,19 +531,84 @@ fn trim_system_file_cache() -> Result<bool, PlatformError> {
     }
 
     let ok = unsafe { SetSystemFileCacheSize(usize::MAX, usize::MAX, 0) };
+    let restored = previous.PrivilegeCount == 0
+        || unsafe {
+            AdjustTokenPrivileges(
+                token,
+                0,
+                &previous,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ) != 0
+                && GetLastError() == 0
+        };
+    let restore_error = std::io::Error::last_os_error();
     unsafe {
         CloseHandle(token);
     }
-    if ok == 0 {
-        Ok(false)
-    } else {
-        Ok(true)
+    if !restored {
+        return Err(PlatformError::new(
+            PlatformErrorKind::System,
+            format!("AdjustTokenPrivileges (restore): {restore_error}"),
+        ));
     }
+    Ok(ok != 0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    fn memory_at(load: u32, low: Option<bool>) -> SystemMemoryStats {
+        SystemMemoryStats {
+            memory_load_percent: load,
+            total_phys_bytes: 100 * 1024 * 1024,
+            available_phys_bytes: (100 - u64::from(load)) * 1024 * 1024,
+            low_memory_signal: low,
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn background_trim_scales_with_pressure_and_honors_windows_signal() {
+        let policy = |load| process_trim_policy(memory_at(load, None));
+        assert_eq!(policy(69).0, 0);
+        assert_eq!(policy(70), (3, 256 * 1024 * 1024));
+        assert_eq!(policy(85), (6, 128 * 1024 * 1024));
+        assert_eq!(policy(95), (12, 64 * 1024 * 1024));
+        assert_eq!(process_trim_policy(memory_at(65, Some(true))), policy(95));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn background_trim_stops_when_pressure_drops_or_signal_clears() {
+        let normal = |load| memory_at(load, Some(false));
+        let low = |load| memory_at(load, Some(true));
+        assert!(!memory_pressure_eased(normal(90), normal(88)));
+        assert!(memory_pressure_eased(normal(90), normal(87)));
+        assert!(memory_pressure_eased(normal(85), normal(84)));
+        assert!(!memory_pressure_eased(low(90), low(85)));
+        assert!(memory_pressure_eased(low(90), normal(90)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn memory_release_measures_only_the_test_process() {
+        let mut pages = vec![0u8; 32 * 1024 * 1024];
+        for page in pages.chunks_mut(4096) {
+            page[0] = 1;
+        }
+        let report = release_memory_with(|_| (0, 0), || Ok(false)).unwrap();
+        eprintln!("{report:?}");
+        assert!(report.trimmed_current_process);
+        assert_eq!(report.trimmed_process_count, 0);
+        assert!(!report.trimmed_system_file_cache);
+        assert!(report.before_working_set_bytes.unwrap() >= pages.len() as u64);
+        assert!(report.after_working_set_bytes.is_some());
+        assert!(pages.chunks(4096).all(|page| page[0] == 1));
+    }
 
     #[test]
     fn reveal_invalid_path_is_error() {

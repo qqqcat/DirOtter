@@ -260,6 +260,10 @@ impl CacheStore {
         })
     }
 
+    pub fn has_snapshot(&self, root: &str) -> bool {
+        snapshot_path_for(&self.session_root, root).is_file()
+    }
+
     pub fn load_latest_snapshot(&self, root: &str) -> Result<Option<NodeStore>, StorageError> {
         Self::load_snapshot_from_session_root(&self.session_root, root)
     }

@@ -64,6 +64,7 @@ pub(crate) struct DeleteFinishedPayload {
 }
 
 pub(crate) struct DeleteFinalizePayload {
+    pub(crate) show_failures: bool,
     pub(crate) report: ExecutionReport,
     pub(crate) store: Option<NodeStore>,
     pub(crate) summary: ScanSummary,
@@ -174,11 +175,31 @@ impl DuplicateScanSession {
     }
 }
 
-pub(crate) fn start_memory_release_session(ctx: egui::Context) -> MemoryReleaseSession {
+pub(crate) fn start_memory_release_session(
+    ctx: egui::Context,
+    cached_store: Option<NodeStore>,
+) -> MemoryReleaseSession {
     let relay = Arc::new(Mutex::new(MemoryReleaseRelayState { finished: None }));
     let relay_state = Arc::clone(&relay);
     std::thread::spawn(move || {
-        let result = dirotter_platform::release_system_memory();
+        // Dropping a large index can take longer than a frame.
+        let baseline = cached_store.as_ref().map(|_| {
+            (
+                dirotter_platform::system_memory_stats().ok(),
+                dirotter_platform::process_memory_stats().ok(),
+            )
+        });
+        drop(cached_store);
+        let mut result = dirotter_platform::release_system_memory();
+        if let (Some((system, process)), Ok(report)) = (baseline, &mut result) {
+            if let Some(stats) = system {
+                report.before_available_phys_bytes = stats.available_phys_bytes;
+                report.before_memory_load_percent = stats.memory_load_percent;
+            }
+            if let Some(stats) = process {
+                report.before_working_set_bytes = Some(stats.working_set_bytes);
+            }
+        }
         let mut state = relay_state.lock().expect("memory release relay lock");
         state.finished = Some(result);
         drop(state);
@@ -229,6 +250,7 @@ pub(crate) fn take_finished_delete(session: &DeleteSession) -> Option<DeleteFini
 }
 
 pub(crate) struct DeleteFinalizeInput {
+    pub(crate) show_failures: bool,
     pub(crate) started_at: Instant,
     pub(crate) label: String,
     pub(crate) target_count: usize,
@@ -267,6 +289,7 @@ pub(crate) fn start_delete_finalize_session(
     std::thread::spawn(move || {
         let summary_before = input.summary.clone();
         let targets = input.succeeded_targets;
+        let removed = RemovedPaths::new(&targets);
         let (
             store,
             summary,
@@ -309,20 +332,21 @@ pub(crate) fn start_delete_finalize_session(
             (
                 None,
                 subtract_summary(summary_before, &targets),
-                prune_cleanup_analysis(input.cleanup_analysis, &targets),
-                filter_ranked_paths(input.live_top_files, &targets),
-                filter_ranked_paths(input.live_top_dirs, &targets),
-                filter_ranked_paths(input.completed_top_files, &targets),
-                filter_ranked_paths(input.completed_top_dirs, &targets),
+                prune_cleanup_analysis(input.cleanup_analysis, &removed, &input.report),
+                filter_ranked_paths(input.live_top_files, &removed),
+                update_ranked_dirs(input.live_top_dirs, &removed, &targets),
+                filter_ranked_paths(input.completed_top_files, &removed),
+                update_ranked_dirs(input.completed_top_dirs, &removed, &targets),
             )
         };
 
         let payload = DeleteFinalizePayload {
+            show_failures: input.show_failures,
             report: input.report,
             store,
             summary,
             cleanup_analysis,
-            live_files: filter_ranked_paths(input.live_files, &targets),
+            live_files: filter_ranked_paths(input.live_files, &removed),
             live_top_files,
             live_top_dirs,
             completed_top_files,
@@ -330,7 +354,7 @@ pub(crate) fn start_delete_finalize_session(
             errors: input
                 .errors
                 .into_iter()
-                .filter(|error| !path_matches_any_target(&error.path, &targets))
+                .filter(|error| !removed.contains(&error.path))
                 .collect(),
         };
         let mut state = relay_state.lock().expect("delete finalize relay lock");
@@ -479,53 +503,72 @@ pub(crate) fn take_finished_duplicate_scan(
     relay.finished.take()
 }
 
-fn filter_ranked_paths(items: Vec<RankedPath>, targets: &[SelectedTarget]) -> Vec<RankedPath> {
+fn filter_ranked_paths(items: Vec<RankedPath>, removed: &RemovedPaths<'_>) -> Vec<RankedPath> {
     items
         .into_iter()
-        .filter(|(path, _)| !path_matches_any_target(path.as_ref(), targets))
+        .filter(|(path, _)| !removed.contains(path))
         .collect()
 }
 
-fn path_matches_target(path: &str, target: &SelectedTarget) -> bool {
-    if path == target.path.as_ref() {
-        return true;
+fn update_ranked_dirs(
+    items: Vec<RankedPath>,
+    removed: &RemovedPaths<'_>,
+    targets: &[SelectedTarget],
+) -> Vec<RankedPath> {
+    let mut items = filter_ranked_paths(items, removed);
+    for (dir, bytes) in &mut items {
+        for target in targets {
+            if target
+                .path
+                .strip_prefix(dir.as_ref())
+                .is_some_and(|rest| dir.ends_with(['\\', '/']) || rest.starts_with(['\\', '/']))
+            {
+                *bytes = bytes.saturating_sub(target.size_bytes);
+            }
+        }
     }
-    if !matches!(target.kind, dirotter_core::NodeKind::Dir) {
-        return false;
-    }
-    let Some(rest) = path.strip_prefix(target.path.as_ref()) else {
-        return false;
-    };
-    rest.starts_with('\\') || rest.starts_with('/')
+    items.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
+    items
 }
 
-fn path_matches_any_target(path: &str, targets: &[SelectedTarget]) -> bool {
-    targets
-        .iter()
-        .any(|target| path_matches_target(path, target))
+// Partial cache cleanup may report thousands of individual files.
+struct RemovedPaths<'a> {
+    paths: HashSet<&'a str>,
+    dirs: HashSet<&'a str>,
+}
+
+impl<'a> RemovedPaths<'a> {
+    fn new(targets: &'a [SelectedTarget]) -> Self {
+        Self {
+            paths: targets.iter().map(|target| target.path.as_ref()).collect(),
+            dirs: targets
+                .iter()
+                .filter(|target| target.kind == NodeKind::Dir)
+                .map(|target| target.path.as_ref())
+                .collect(),
+        }
+    }
+
+    fn contains(&self, path: &str) -> bool {
+        self.paths.contains(path)
+            || (!self.dirs.is_empty()
+                && path
+                    .match_indices(['\\', '/'])
+                    .any(|(offset, _)| self.dirs.contains(&path[..offset])))
+    }
 }
 
 fn rebuild_store_without_targets(
     store: &NodeStore,
     targets: &[SelectedTarget],
 ) -> Option<NodeStore> {
-    let target_paths: HashSet<_> = targets.iter().map(|target| target.path.as_ref()).collect();
-    let target_dirs: HashSet<_> = targets
-        .iter()
-        .filter(|target| target.kind == NodeKind::Dir)
-        .map(|target| target.path.as_ref())
-        .collect();
+    let removed = RemovedPaths::new(targets);
     let mut next = NodeStore::default();
     let mut id_map: std::collections::HashMap<NodeId, NodeId> = std::collections::HashMap::new();
 
     for node in &store.nodes {
         let node_path = store.node_path(node);
-        if target_paths.contains(node_path)
-            || (!target_dirs.is_empty()
-                && node_path
-                    .match_indices(['\\', '/'])
-                    .any(|(offset, _)| target_dirs.contains(&node_path[..offset])))
-        {
+        if removed.contains(node_path) {
             continue;
         }
         let parent = if let Some(old_id) = node.parent {
@@ -581,12 +624,34 @@ fn subtract_summary(summary: ScanSummary, targets: &[SelectedTarget]) -> ScanSum
 
 fn prune_cleanup_analysis(
     analysis: Option<CleanupAnalysis>,
-    targets: &[SelectedTarget],
+    removed: &RemovedPaths<'_>,
+    report: &ExecutionReport,
 ) -> Option<CleanupAnalysis> {
     let mut analysis = analysis?;
+    for result in report
+        .items
+        .iter()
+        .filter(|item| !item.removed_paths.is_empty())
+    {
+        if let Some(item) = analysis
+            .items
+            .iter_mut()
+            .find(|item| item.target.path.as_ref() == result.path)
+        {
+            let target = &mut item.target;
+            target.size_bytes = target.size_bytes.saturating_sub(result.removed_bytes);
+            for (_, is_dir, _) in &result.removed_paths {
+                if *is_dir {
+                    target.dir_count = target.dir_count.saturating_sub(1);
+                } else {
+                    target.file_count = target.file_count.saturating_sub(1);
+                }
+            }
+        }
+    }
     analysis
         .items
-        .retain(|item| !path_matches_any_target(item.target.path.as_ref(), targets));
+        .retain(|item| item.target.size_bytes > 0 && !removed.contains(&item.target.path));
     let mut category_map: std::collections::HashMap<
         crate::cleanup::CleanupCategory,
         crate::cleanup::CleanupCategorySummary,

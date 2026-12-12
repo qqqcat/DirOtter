@@ -378,6 +378,7 @@ pub(super) fn ui_inspector(app: &mut DirOtterNativeApp, ui: &mut egui::Ui) {
                 );
                 ui.add_space(10.0);
                 if let Some(system_free) = memory_status_view.system_free_value.as_ref() {
+                    ui.label(app.t("可用内存", "Available RAM"));
                     ui.label(egui::RichText::new(system_free).size(28.0).strong());
                     ui.add_space(8.0);
                 }
@@ -411,7 +412,7 @@ pub(super) fn ui_inspector(app: &mut DirOtterNativeApp, ui: &mut egui::Ui) {
                     ui.add_space(6.0);
                     stacked_stat_block(
                         ui,
-                        app.t("系统可用内存增加约", "System free memory increased by about"),
+                        app.t("可用内存", "Available RAM"),
                         delta,
                         memory_status_view
                             .release_delta_hint

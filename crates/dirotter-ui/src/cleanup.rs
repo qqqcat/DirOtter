@@ -3,10 +3,9 @@ use crate::{
     MAX_CLEANUP_ITEMS_PER_CATEGORY, MAX_CLEANUP_TOTAL_ITEMS, MIN_CACHE_DIR_BYTES,
     MIN_CLEANUP_BYTES,
 };
-use dirotter_actions::ExecutionMode;
+use dirotter_actions::{is_internal_cleanup_name, ExecutionMode};
 use dirotter_core::{NodeKind, NodeStore, RiskLevel};
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -47,14 +46,16 @@ pub(crate) struct CleanupAnalysis {
     pub(crate) items: Vec<CleanupCandidate>,
 }
 
-pub(crate) fn cleanup_category_for_path(path: &str, kind: NodeKind) -> CleanupCategory {
-    let lower = path.to_ascii_lowercase();
-    let extension = PathBuf::from(path)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(|ext| format!(".{}", ext.to_ascii_lowercase()))
-        .unwrap_or_default();
+fn cleanup_rule_path(path: &str) -> String {
+    let mut lower = path.to_ascii_lowercase();
+    if lower.contains('/') && lower.contains(':') {
+        lower = lower.replace('/', "\\");
+    }
+    lower
+}
 
+pub(crate) fn cleanup_category_for_path(path: &str, kind: NodeKind) -> CleanupCategory {
+    let lower = cleanup_rule_path(path);
     if is_system_path(&lower) {
         return CleanupCategory::System;
     }
@@ -64,6 +65,11 @@ pub(crate) fn cleanup_category_for_path(path: &str, kind: NodeKind) -> CleanupCa
     if lower.contains("\\downloads\\") || lower.ends_with("\\downloads") {
         return CleanupCategory::Downloads;
     }
+    let extension = PathBuf::from(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| format!(".{}", ext.to_ascii_lowercase()))
+        .unwrap_or_default();
     if matches!(
         extension.as_str(),
         ".mp4" | ".mkv" | ".avi" | ".mov" | ".wmv" | ".flv" | ".webm"
@@ -86,15 +92,28 @@ pub(crate) fn cleanup_category_for_path(path: &str, kind: NodeKind) -> CleanupCa
 }
 
 pub(crate) fn cleanup_risk_for_path(path: &str, category: CleanupCategory) -> RiskLevel {
-    let lower = path.to_ascii_lowercase();
+    let lower = cleanup_rule_path(path);
     if is_system_path(&lower)
         || lower.ends_with("\\hiberfil.sys")
         || lower.ends_with("\\pagefile.sys")
         || lower.ends_with("\\swapfile.sys")
     {
         RiskLevel::High
+    } else if lower.split('\\').any(|part| matches!(part, "temp" | "tmp")) {
+        // Temp often contains active installers, build tools, and user projects.
+        RiskLevel::Medium
     } else if category == CleanupCategory::Cache {
-        RiskLevel::Low
+        // A project or backup can also contain folders named Cache.
+        if lower.contains("\\appdata\\local\\")
+            || lower.contains("\\appdata\\locallow\\")
+            || lower.contains("\\appdata\\roaming\\")
+            || lower.ends_with("\\__pycache__")
+            || lower.contains("\\__pycache__\\")
+        {
+            RiskLevel::Low
+        } else {
+            RiskLevel::Medium
+        }
     } else if lower.contains("\\appdata\\") {
         RiskLevel::Medium
     } else {
@@ -119,8 +138,8 @@ pub(crate) fn build_cleanup_analysis(store: &NodeStore) -> CleanupAnalysis {
         .filter(|node| {
             let path = store.node_path(node);
             node.kind == NodeKind::Dir
-                && is_cache_path(&path.to_ascii_lowercase(), node.kind)
                 && node.size_subtree.max(node.size_self) >= MIN_CACHE_DIR_BYTES
+                && cleanup_category_for_path(path, node.kind) == CleanupCategory::Cache
         })
         .collect();
     cache_dirs.sort_by(|a, b| {
@@ -140,14 +159,33 @@ pub(crate) fn build_cleanup_analysis(store: &NodeStore) -> CleanupAnalysis {
             continue;
         }
 
+        // Session snapshots and staging live directly in Temp/cache directories.
+        // The executor skips them, so they must not inflate the estimate.
+        let excluded_bytes: u64 = store
+            .children
+            .get(&node.id)
+            .into_iter()
+            .flatten()
+            .map(|id| &store.nodes[id.0])
+            .filter(|child| is_internal_cleanup_name(store.node_name(child).as_ref()))
+            .map(|child| child.size_subtree.max(child.size_self))
+            .sum();
+        let size_bytes = node
+            .size_subtree
+            .max(node.size_self)
+            .saturating_sub(excluded_bytes);
+        if size_bytes < MIN_CACHE_DIR_BYTES {
+            continue;
+        }
         cache_scope_paths.insert(node_path);
+        let risk = cleanup_risk_for_path(node_path, CleanupCategory::Cache);
         let target = SelectedTarget {
             node_id: Some(node.id),
             name: store
                 .resolve_string_arc(node.name_id)
                 .unwrap_or_else(|| std::sync::Arc::from("")),
             path: node.path.clone(),
-            size_bytes: node.size_subtree.max(node.size_self),
+            size_bytes,
             kind: node.kind,
             file_count: node.file_count,
             dir_count: node.dir_count,
@@ -160,11 +198,11 @@ pub(crate) fn build_cleanup_analysis(store: &NodeStore) -> CleanupAnalysis {
                     target.size_bytes,
                     unused_days,
                     CleanupCategory::Cache,
-                    RiskLevel::Low,
+                    risk,
                 ),
                 target,
                 category: CleanupCategory::Cache,
-                risk: RiskLevel::Low,
+                risk,
                 unused_days,
             },
         );
@@ -181,7 +219,9 @@ pub(crate) fn build_cleanup_analysis(store: &NodeStore) -> CleanupAnalysis {
         }
 
         let category = cleanup_category_for_path(node_path, node.kind);
-        let risk = cleanup_risk_for_path(node_path, category);
+        if category == CleanupCategory::System && is_internal_path(&cleanup_rule_path(node_path)) {
+            continue;
+        }
         if category == CleanupCategory::Other && node.size_self < MIN_CLEANUP_BYTES * 4 {
             continue;
         }
@@ -189,6 +229,11 @@ pub(crate) fn build_cleanup_analysis(store: &NodeStore) -> CleanupAnalysis {
             continue;
         }
 
+        let risk = if category == CleanupCategory::System {
+            RiskLevel::High
+        } else {
+            cleanup_risk_for_path(node_path, category)
+        };
         let unused_days = None;
         let score = cleanup_score(node.size_self, unused_days, category, risk);
         if risk != RiskLevel::High && score < 1.0 {
@@ -280,17 +325,7 @@ pub(crate) fn cleanup_delete_mode_for_category(category: CleanupCategory) -> Exe
     }
 }
 
-pub(crate) fn can_fast_purge_path(path: &str) -> bool {
-    let kind = fs::metadata(path)
-        .ok()
-        .map(|meta| {
-            if meta.is_dir() {
-                NodeKind::Dir
-            } else {
-                NodeKind::File
-            }
-        })
-        .unwrap_or(NodeKind::File);
+pub(crate) fn can_fast_purge_path(path: &str, kind: NodeKind) -> bool {
     let category = cleanup_category_for_path(path, kind);
     let risk = cleanup_risk_for_path(path, category);
     category == CleanupCategory::Cache && risk == RiskLevel::Low
@@ -316,29 +351,33 @@ fn is_system_path(lower_path: &str) -> bool {
         || lower_path.contains("\\programdata")
         || lower_path.contains("\\system volume information")
         || lower_path.contains("\\$recycle.bin")
+        || is_internal_path(lower_path)
+}
+
+fn is_internal_path(lower_path: &str) -> bool {
+    lower_path.contains("dirotter-")
+        && lower_path
+            .split(['\\', '/'])
+            .any(|part| is_internal_cleanup_name(part.as_ref()))
 }
 
 fn is_cache_path(lower_path: &str, kind: NodeKind) -> bool {
-    lower_path.contains("\\appdata\\local\\temp")
-        || lower_path.contains("\\temp\\")
-        || lower_path.ends_with("\\temp")
-        || lower_path.contains("\\cache\\")
-        || lower_path.ends_with("\\cache")
-        || lower_path.contains("\\.cache\\")
-        || lower_path.ends_with("\\.cache")
-        || lower_path.contains("\\localcache\\")
-        || lower_path.ends_with("\\localcache")
-        || lower_path.contains("\\inetcache\\")
-        || lower_path.ends_with("\\inetcache")
-        || lower_path.contains("\\__pycache__\\")
-        || lower_path.ends_with("\\__pycache__")
-        || lower_path.contains("\\tmp\\")
-        || lower_path.ends_with("\\tmp")
-        || (matches!(kind, NodeKind::Dir)
-            && (lower_path.ends_with("\\gpucache")
-                || lower_path.ends_with("\\shadercache")
-                || lower_path.ends_with("\\code cache")
-                || lower_path.ends_with("\\cached data")))
+    // A scan may start inside Temp. Its ordinary descendants are not cache roots.
+    let directory = match kind {
+        NodeKind::Dir => lower_path.trim_end_matches('\\'),
+        NodeKind::File => match lower_path.rsplit_once('\\') {
+            Some((parent, _)) => parent,
+            None => return false,
+        },
+    };
+    match directory.rsplit('\\').next() {
+        Some("temp" | "tmp") => kind == NodeKind::Dir,
+        Some(
+            "cache" | ".cache" | "localcache" | "inetcache" | "__pycache__" | "gpucache"
+            | "shadercache" | "code cache" | "cached data",
+        ) => true,
+        _ => false,
+    }
 }
 
 fn cleanup_score(
@@ -394,5 +433,119 @@ fn push_ranked_cleanup_candidate(
     });
     if bucket.len() > limit {
         bucket.truncate(limit);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scanning_inside_temp_does_not_recommend_the_scan_root_or_internal_snapshots() {
+        let mut store = NodeStore::default();
+        let path = r"C:\Users\A\AppData\Local\Temp\project";
+        let root = store.add_node(None, "project".into(), path.into(), NodeKind::Dir, 0);
+        for name in ["source", "dirotter-session-123", ".dirotter-staging"] {
+            let directory = format!(r"{path}\{name}");
+            let dir = store.add_node(Some(root), name.into(), directory.clone(), NodeKind::Dir, 0);
+            store.add_node(
+                Some(dir),
+                "file.bin".into(),
+                format!(r"{directory}\file.bin"),
+                NodeKind::File,
+                2 * 1024 * 1024 * 1024,
+            );
+        }
+        let analysis = build_cleanup_analysis(&store);
+        assert_eq!(analysis.quick_clean_bytes, 0);
+        assert_eq!(analysis.items.len(), 1);
+        assert_eq!(analysis.items[0].risk, RiskLevel::Medium);
+        assert_eq!(analysis.items[0].target.kind, NodeKind::File);
+    }
+
+    #[test]
+    fn temp_estimate_excludes_session_and_staging_bytes() {
+        let mut store = NodeStore::default();
+        let path = r"C:\Users\A\AppData\Local\Temp";
+        let root = store.add_node(None, "Temp".into(), path.into(), NodeKind::Dir, 0);
+        for name in ["data", "dirotter-session-123", ".dirotter-staging"] {
+            store.add_node(
+                Some(root),
+                name.into(),
+                format!(r"{path}\{name}"),
+                NodeKind::Dir,
+                MIN_CACHE_DIR_BYTES,
+            );
+        }
+        let analysis = build_cleanup_analysis(&store);
+        assert_eq!(analysis.reclaimable_bytes, MIN_CACHE_DIR_BYTES);
+        assert_eq!(analysis.quick_clean_bytes, 0);
+    }
+
+    #[test]
+    fn quick_cleanup_excludes_system_and_ambiguous_cache_directories() {
+        let mut store = NodeStore::default();
+        let root = store.add_node(None, "C:".into(), r"C:\".into(), NodeKind::Dir, 0);
+        let safe = r"C:\Users\A\AppData\Roaming\douyin\Cache";
+        let protected = [
+            r"C:\Windows\WinSxS\Temp",
+            r"C:\Windows\assembly\temp",
+            r"C:/Windows/System32/Cache",
+            r"C:\ProgramData\vendor\Cache",
+            r"C:\Program Files\vendor\Temp",
+            r"C:\$Recycle.Bin\Cache",
+        ];
+        let ambiguous = [
+            r"C:\Users\A\AppData\Local\Temp",
+            r"C:\projects\Temp",
+            r"C:\projects\tmp",
+            r"C:\projects\.cache",
+        ];
+        let templates = r"C:\Users\A\AppData\Local\Templates";
+        for path in protected
+            .into_iter()
+            .chain(ambiguous)
+            .chain([templates, safe])
+        {
+            let dir = store.add_node(Some(root), "dir".into(), path.into(), NodeKind::Dir, 0);
+            store.add_node(
+                Some(dir),
+                "data".into(),
+                format!(r"{path}\data"),
+                NodeKind::File,
+                MIN_CACHE_DIR_BYTES,
+            );
+        }
+
+        let analysis = build_cleanup_analysis(&store);
+        assert_eq!(analysis.quick_clean_bytes, MIN_CACHE_DIR_BYTES);
+        assert!(analysis
+            .items
+            .iter()
+            .any(|item| item.target.path.as_ref() == safe && item.risk == RiskLevel::Low));
+        for path in protected {
+            assert!(
+                analysis.items.iter().any(|item| {
+                    item.target.path.starts_with(path)
+                        && item.category == CleanupCategory::System
+                        && item.risk == RiskLevel::High
+                }),
+                "{path}"
+            );
+        }
+        for path in ambiguous {
+            assert!(
+                analysis.items.iter().any(|item| {
+                    item.target.path.as_ref() == path
+                        && item.category == CleanupCategory::Cache
+                        && item.risk == RiskLevel::Medium
+                }),
+                "{path}"
+            );
+        }
+        assert!(!analysis
+            .items
+            .iter()
+            .any(|item| item.target.path.starts_with(templates)));
     }
 }

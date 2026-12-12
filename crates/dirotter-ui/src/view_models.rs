@@ -595,7 +595,14 @@ impl DirOtterNativeApp {
             ),
         };
         CleanupDeleteConfirmViewModel {
-            intro,
+            intro: if request.category == CleanupCategory::Cache {
+                self.t(
+                    "只清理缓存目录中的内容，使用中的文件可能保留。此操作不经过回收站。",
+                    "Only the contents of cache folders are removed. Files in use may remain. This bypasses the recycle bin.",
+                )
+            } else {
+                intro
+            },
             task_value: request.label.clone(),
             task_hint: self.t("规则驱动清理", "Rule-driven cleanup"),
             item_count_value: format_count(request.targets.len() as u64),
@@ -753,9 +760,9 @@ impl DirOtterNativeApp {
         let has_selection = selected_target.is_some();
         let delete_active = self.delete_active();
         let can_fast_purge_selection = selected_target
-            .map(|target| self.can_fast_purge_path(target.path.as_ref()))
+            .map(|target| self.can_fast_purge_target(target))
             .unwrap_or(false);
-        let can_release_memory = !self.system_memory_release_active();
+        let can_release_memory = self.can_release_system_memory();
         let info_message = if delete_active {
             Some(
                 self.t(
@@ -801,8 +808,8 @@ impl DirOtterNativeApp {
                 .to_string(),
             release_memory_tooltip: self
                 .t(
-                    "基于 Windows 官方能力，尝试收缩当前会话中的高占用进程，并在权限允许时裁剪系统文件缓存。",
-                    "Uses Windows-supported memory trimming to shrink large interactive processes and, when allowed, trim the system file cache.",
+                    "先收缩 DirOtter 工作集。内存紧张时，再处理当前会话中内存占用较大的后台进程。仅当 Windows 发出低内存信号时才尝试裁剪系统文件缓存。",
+                    "Trims DirOtter first. Under memory pressure, it also trims large background processes in this session. The system file cache is only trimmed on a Windows low-memory signal.",
                 )
                 .to_string(),
             can_open_location: has_selection,
@@ -887,7 +894,16 @@ impl DirOtterNativeApp {
             .iter()
             .filter(|item| !item.success)
             .map(|item| ExecutionFailureDetailsItemViewModel {
-                failure_title: self.delete_failure_title(item.failure_kind, item.retries),
+                failure_title: if item.removed_bytes > 0 {
+                    format!(
+                        "{} · {} · {}",
+                        self.t("部分项目已处理", "Cleanup Partially Completed"),
+                        format_bytes(item.removed_bytes),
+                        self.delete_failure_title(item.failure_kind, item.retries)
+                    )
+                } else {
+                    self.delete_failure_title(item.failure_kind, item.retries)
+                },
                 failure_body: self.delete_failure_body(item.failure_kind, item.retries),
                 path_value: item.path.clone(),
                 suggestion_title: self.t("建议", "Suggested Next Step").to_string(),
@@ -936,6 +952,17 @@ impl DirOtterNativeApp {
         })
     }
 
+    pub(super) fn memory_change(report: &dirotter_platform::SystemMemoryReleaseReport) -> String {
+        let before = report.before_available_phys_bytes;
+        let after = report.after_available_phys_bytes;
+        let sign = match after.cmp(&before) {
+            std::cmp::Ordering::Less => "−",
+            std::cmp::Ordering::Greater => "+",
+            std::cmp::Ordering::Equal => "",
+        };
+        format!("{sign}{}", format_bytes(before.abs_diff(after)))
+    }
+
     pub(super) fn inspector_memory_status_view_model(&self) -> InspectorMemoryStatusViewModel {
         let release_delta_hint = self.last_system_memory_release.map(|report| {
             let mut hint = format!(
@@ -948,6 +975,23 @@ impl DirOtterNativeApp {
                 self.t("扫描候选", "Scanned candidates"),
                 report.scanned_process_count
             );
+            hint.push_str(&format!(
+                "\n{} {} → {}",
+                self.t("可用内存", "Available RAM"),
+                format_bytes(report.before_available_phys_bytes),
+                format_bytes(report.after_available_phys_bytes)
+            ));
+            if let (Some(before), Some(after)) = (
+                report.before_working_set_bytes,
+                report.after_working_set_bytes,
+            ) {
+                hint.push_str(&format!(
+                    "\n{} {} → {}",
+                    self.t("DirOtter 工作集", "DirOtter working set"),
+                    format_bytes(before),
+                    format_bytes(after)
+                ));
+            }
             if report.trimmed_system_file_cache {
                 hint.push_str(&format!(
                     "  |  {}",
@@ -969,7 +1013,7 @@ impl DirOtterNativeApp {
                 .map(|memory| format!("{}%", memory.memory_load_percent)),
             release_delta_value: self
                 .last_system_memory_release
-                .map(|report| format_bytes(report.available_phys_delta())),
+                .as_ref().map(Self::memory_change),
             release_delta_hint,
             active_message: self.system_memory_release_active().then(|| {
                 self.t(
@@ -1044,15 +1088,19 @@ impl DirOtterNativeApp {
             banner_title: self.cleanup_category_label(category).to_string(),
             banner_message: self
                 .t(
-                    "绿色会默认勾选，黄色默认不勾选；红色项请点击条目后用“打开所选位置”自行确认处理。",
-                    "Safe items are selected by default and warning items stay unchecked. For red items, click the row and use Open Selected Location for manual review.",
+                    "点击路径可单选，勾选复选框可多选。红色项仅供查看。",
+                    "Click a path to select just that item, or use the checkboxes to select several. Red items can only be inspected.",
                 )
                 .to_string(),
             selected_count_value: format_count(selected_count as u64),
             selected_bytes_value: format_bytes(selected_bytes),
             select_safe_enabled: !delete_active,
             clear_selected_enabled: !delete_active,
-            open_selected_enabled: self.selected_target().is_some(),
+            open_selected_enabled: items.iter().any(|item| {
+                self.selection_matches_path(&item.target.path)
+                    && (item.risk == RiskLevel::High
+                        || self.cleanup.selected_paths.contains(item.target.path.as_ref()))
+            }),
             header_primary_enabled: selected_count > 0 && !delete_active,
             permanent_enabled: selected_count > 0 && !delete_active,
             footer_primary_enabled: selected_count > 0 && !delete_active,
@@ -1060,7 +1108,7 @@ impl DirOtterNativeApp {
             clear_selected_label: self.t("清空所选", "Clear Selected").to_string(),
             open_selected_label: self.t("打开所选位置", "Open Selected").to_string(),
             header_primary_label: header_primary_label.to_string(),
-            permanent_label: self.t("永久删除", "Delete Permanently").to_string(),
+            permanent_label: self.t("永久删除选中项", "Delete Selected Permanently").to_string(),
             footer_primary_label: footer_primary_label.to_string(),
             close_label: self.t("关闭", "Close").to_string(),
             items: items
@@ -1069,7 +1117,8 @@ impl DirOtterNativeApp {
                     target: item.target.clone(),
                     checked: self.cleanup.selected_paths.contains(item.target.path.as_ref()),
                     enabled: item.risk != RiskLevel::High,
-                    selected: self.selection_matches_target(&item.target),
+                    selected: self.cleanup.selected_paths.contains(item.target.path.as_ref())
+                        || (item.risk == RiskLevel::High && self.selection_matches_path(&item.target.path)),
                     path_value: truncate_middle(item.target.path.as_ref(), 72),
                     size_value: format_bytes(item.target.size_bytes),
                     risk: item.risk,

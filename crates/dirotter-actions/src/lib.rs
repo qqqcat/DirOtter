@@ -8,6 +8,9 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 
+mod cache_cleanup;
+pub use cache_cleanup::is_internal_cleanup_name;
+
 #[derive(Debug, Clone)]
 pub struct DeletionItem {
     pub path: String,
@@ -17,6 +20,7 @@ pub struct DeletionItem {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum SelectionOrigin {
+    CacheCleanup,
     Duplicates,
     TopFiles,
     Manual,
@@ -51,6 +55,9 @@ pub enum ExecutionMode {
 #[derive(Debug, Clone)]
 pub struct ExecutionResultItem {
     pub path: String,
+    /// (Path, is_directory, file_bytes) for entries removed from a partially cleaned cache.
+    pub removed_paths: Vec<(String, bool, u64)>,
+    pub removed_bytes: u64,
     pub success: bool,
     pub message: String,
     pub failure_kind: Option<ActionFailureKind>,
@@ -225,6 +232,7 @@ fn execute_internal(
     let mut staged_paths = Vec::new();
 
     for file in &plan.files {
+        let mut removed = cache_cleanup::Removed::default();
         let dry_run_check =
             validate_deletion_target(Path::new(&file.path), file.risk, mode, true).err();
         let validation =
@@ -262,6 +270,10 @@ fn execute_internal(
                         Some(path_kind(&file.path).to_string()),
                         None,
                     )
+                } else if plan.selection_origin == SelectionOrigin::CacheCleanup
+                    && mode != ExecutionMode::RecycleBin
+                {
+                    cache_cleanup::execute(&file.path, mode, simulated, &mut removed)
                 } else if simulated {
                     (
                         true,
@@ -279,7 +291,9 @@ fn execute_internal(
             }
         };
 
-        if let Some(staged_path) = staged_path {
+        // A failed rename can fall back to immediate deletion. Never purge the
+        // original name again, as another process may already have recreated it.
+        if let Some(staged_path) = staged_path.filter(|path| path != &file.path) {
             staged_paths.push(staged_path);
         }
 
@@ -306,6 +320,8 @@ fn execute_internal(
 
         let item = ExecutionResultItem {
             path: file.path.clone(),
+            removed_paths: removed.paths,
+            removed_bytes: removed.bytes,
             success,
             message,
             failure_kind,
@@ -423,10 +439,6 @@ fn validate_deletion_target(
     let protected_reason = ((mode == ExecutionMode::Permanent || mode == ExecutionMode::FastPurge)
         && risk == RiskLevel::High)
         .then_some(ActionFailureKind::Protected);
-
-    if !path.exists() {
-        return Err(ActionFailureKind::Missing);
-    }
 
     let meta = std::fs::metadata(path).map_err(|e| map_io_error(&e))?;
     if !(meta.is_file() || meta.is_dir()) {

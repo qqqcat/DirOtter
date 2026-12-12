@@ -86,7 +86,7 @@ pub(super) fn ui_duplicates(app: &mut DirOtterNativeApp, ui: &mut egui::Ui) {
         return;
     }
 
-    if app.store.is_none() {
+    if app.store.is_none() && !app.duplicates.review_completed {
         tone_banner(
             ui,
             app.t("还没有可用结果", "No Completed Result Yet"),
